@@ -1,0 +1,12 @@
+# EQlizer v3.1 — 20-Minute Finals Demo Runbook (`constraints.md` §1 & §9)
+
+**Format:** 20 min presentation + live demo, followed by 5 min Q&A (laptop on battery, Wi-Fi OFF).  
+**Fallback Hierarchy:** (1) Live ONNX on pre-encoded WAVs (default) → (2) `streamlit run demo/app.py -- --cached` → (3) `report/demo_backup.mp4` (≤ 3 min).
+
+| Minute | Segment | Mandatory `constraints.md` §9 Beat & Presenter Action |
+|---:|---|---|
+| **0–3** | **Problem & Hook** | Play two voices speaking identical Hindi line *"Main shukravaar tak payment kar dunga"*. Show `Whisper→BERT` text-only scores both identically while one borrower is breaking down. State Indian NBFC baseline (2–3% manual QA, ₹20k Ombudsman risk) and CCO → Collections Head wedge. |
+| **3–10** | **Live Agentic Demo (Tab 1 + Tab 2)** | 1. Stream the **matched-text pair** live at 1 Hz; show live Arousal/Valence track, 5-state bars, and calm 5 s-held Agent Guidance Card.  2. Click the **3 Pre-Encoded WAV Codec Buttons** (`16k Studio` → `8k G.711 A-law` → `AMR-NB 4.75k + 10 dB Babble`).  3. Trigger distress latch → Protected Mode → show DPD-aware 1-click CRM staging (`DPD 45` 7d cool-off vs `DPD 88` 24h specialist callback) and **SQLite cross-call lock** surviving re-dial.  4. Show `R-PERSISTENT-UNCERTAINTY` stays call-scoped (`TIER2_LOW_SNR_QA`) without locking future calls, plus live **EN/HI IVR modal** & **Withdraw Voice Consent** kill-switch. |
+| **10–15** | **7-Metric Results Table & ROI** | Present all 7 official metrics vs baselines (`CCC`, `UAR`, content-invariance ablation + GRL lexical probe, Stretch #4 status, call-level distress recall + separate `CREMA-D` & uncut Indian multi-turn FAR, speaker-bootstrap fairness gaps, full-load battery `p95` ms + 200–250 calls/64-core server sizing). Show **`13.2%` alert precision & `₹315` (`1.6%`) break-even sensitivity**. |
+| **15–18** | **Ethics & Code-Level Proof** | Run `pytest tests/test_safety_fuzz.py tests/test_no_asr.py` + `python tests/mutate_gate.py` live in terminal (~1 s): 10,000 adversarial post-latch sequences + `>=95%` AST mutant kill rate + AST zero-ASR import check + DPDP `/erase` w/ `legal_hold` & RBI FREE-AI alignment. |
+| **18–20** | **Honest Limits & Close** | Top-5 Failure Register (`stressed`/`resigned` `CREMA-D` `VoiceLevel` proxies, `AMR-NB` perturbation distortion plot, 6 untouched Indian test speakers, acted-to-PSTN domain gap) + 3-phase Shadow→Voicebot→Copilot bank rollout. |

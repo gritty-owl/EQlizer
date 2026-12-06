@@ -1,0 +1,69 @@
+{
+  "val_sweep_top5": [
+    {
+      "tau": 0.35,
+      "tau_hi": 0.75,
+      "k": 3,
+      "n": 5,
+      "val_recall": 0.25,
+      "val_far": 0.25,
+      "expected_cost": 7.75
+    },
+    {
+      "tau": 0.35,
+      "tau_hi": 0.85,
+      "k": 3,
+      "n": 5,
+      "val_recall": 0.25,
+      "val_far": 0.25,
+      "expected_cost": 7.75
+    },
+    {
+      "tau": 0.35,
+      "tau_hi": 0.75,
+      "k": 4,
+      "n": 6,
+      "val_recall": 0.1667,
+      "val_far": 0.1667,
+      "expected_cost": 8.5
+    },
+    {
+      "tau": 0.35,
+      "tau_hi": 0.85,
+      "k": 4,
+      "n": 6,
+      "val_recall": 0.1667,
+      "val_far": 0.1667,
+      "expected_cost": 8.5
+    },
+    {
+      "tau": 0.4,
+      "tau_hi": 0.75,
+      "k": 4,
+      "n": 6,
+      "val_recall": 0.1667,
+      "val_far": 0.1667,
+      "expected_cost": 8.5
+    }
+  ],
+  "selected_val_operating_point": {
+    "tau": 0.35,
+    "tau_hi": 0.75,
+    "k": 3,
+    "n": 5,
+    "val_recall": 0.25,
+    "val_far": 0.25,
+    "expected_cost": 7.75
+  },
+  "held_out_test_result": {
+    "split": "test",
+    "tau_distress": 0.35,
+    "n_distress_calls": 16,
+    "n_non_distress_calls": 16,
+    "call_level_distress_recall": 0.5,
+    "call_level_false_handoff_rate": 0.4375,
+    "median_time_to_latch_sec": 5.5,
+    "uncertainty_abstention_rate": 0.2962,
+    "note": "Synthetic crossfaded RAVDESS/CREMA-D calls; uncut multi-turn Indian call FAR reported separately."
+  }
+}

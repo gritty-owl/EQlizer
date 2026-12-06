@@ -1,0 +1,75 @@
+{
+  "n_clips": 60,
+  "metrics": {
+    "F0 (pitch)": {
+      "g711_alaw": {
+        "spearman_rho": 0.7332,
+        "norm_wasserstein": 0.6369
+      },
+      "amrnb_12.2k": {
+        "spearman_rho": 0.7653,
+        "norm_wasserstein": 0.6031
+      },
+      "amrnb_4.75k": {
+        "spearman_rho": 0.7485,
+        "norm_wasserstein": 0.6056
+      }
+    },
+    "Loudness": {
+      "g711_alaw": {
+        "spearman_rho": 0.993,
+        "norm_wasserstein": 0.3836
+      },
+      "amrnb_12.2k": {
+        "spearman_rho": 0.9918,
+        "norm_wasserstein": 0.8872
+      },
+      "amrnb_4.75k": {
+        "spearman_rho": 0.985,
+        "norm_wasserstein": 1.5383
+      }
+    },
+    "Jitter": {
+      "g711_alaw": {
+        "spearman_rho": 0.2822,
+        "norm_wasserstein": 1.099
+      },
+      "amrnb_12.2k": {
+        "spearman_rho": 0.3998,
+        "norm_wasserstein": 0.8065
+      },
+      "amrnb_4.75k": {
+        "spearman_rho": 0.4925,
+        "norm_wasserstein": 0.7148
+      }
+    },
+    "Shimmer": {
+      "g711_alaw": {
+        "spearman_rho": 0.6501,
+        "norm_wasserstein": 0.7836
+      },
+      "amrnb_12.2k": {
+        "spearman_rho": 0.7007,
+        "norm_wasserstein": 0.7119
+      },
+      "amrnb_4.75k": {
+        "spearman_rho": 0.6986,
+        "norm_wasserstein": 1.3019
+      }
+    },
+    "HNR": {
+      "g711_alaw": {
+        "spearman_rho": 0.8525,
+        "norm_wasserstein": 0.3251
+      },
+      "amrnb_12.2k": {
+        "spearman_rho": 0.8624,
+        "norm_wasserstein": 0.2483
+      },
+      "amrnb_4.75k": {
+        "spearman_rho": 0.864,
+        "norm_wasserstein": 0.2031
+      }
+    }
+  }
+}

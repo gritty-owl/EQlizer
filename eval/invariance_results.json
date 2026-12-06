@@ -1,0 +1,17 @@
+{
+  "n_test_matched_clips": 192,
+  "n_unique_sentences": 12,
+  "matched_text_ablation": {
+    "text_only_baseline_uar": 0.211,
+    "eqlizer_tier0_uar": 0.4559,
+    "uar_gain_over_text": 0.2449
+  },
+  "time_reversed_stability": {
+    "arousal_forward_vs_reversed_pearson_r": 0.8726
+  },
+  "lexical_sentence_probe": {
+    "chance_accuracy": 0.0833,
+    "post_grl_probe_accuracy": 0.2031,
+    "ratio_to_chance": 2.438
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "n_train": 5406,
+  "n_val": 1220,
+  "n_test": 1217,
+  "temperature": 0.7459,
+  "onnx_path": "D:\\EQlizer\\models\\tier0_egemaps_fp32.onnx",
+  "baseline_egemaps_ridge": {
+    "arousal_ccc": 0.4996,
+    "valence_ccc": 0.3196,
+    "uar_5class": 0.4666
+  },
+  "tier0_egemaps_mlp_grl": {
+    "arousal_ccc": 0.5804,
+    "valence_ccc": 0.4498,
+    "uar_5class": 0.4499,
+    "uar_speaker_ci95": [
+      0.3908,
+      0.4969
+    ],
+    "per_class_recall": {
+      "0": 0.4889,
+      "1": 0.2313,
+      "2": 0.6878,
+      "3": 0.3548,
+      "4": 0.4865
+    }
+  }
+}

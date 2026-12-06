@@ -1,0 +1,30 @@
+{
+  "n_train": 5406,
+  "n_val": 1220,
+  "n_test": 1217,
+  "temperature": 0.5912,
+  "onnx_path": "D:\\EQlizer\\models\\dual_branch_fp32.onnx",
+  "dual_branch_metrics": {
+    "arousal_ccc": 0.594,
+    "valence_ccc": 0.4128,
+    "uar_5class": 0.3822,
+    "uar_speaker_ci95": [
+      0.337,
+      0.4203
+    ],
+    "per_class_recall": {
+      "0": 0.6194,
+      "1": 0.2015,
+      "2": 0.5611,
+      "3": 0.0968,
+      "4": 0.4324
+    },
+    "distressed_recall_cls4": 0.4324
+  },
+  "latency_cpu_ms": {
+    "onnx_plus_logmel_p50": 2.29,
+    "onnx_plus_logmel_p95": 4.06,
+    "full_end_to_end_p50": 50.22,
+    "full_end_to_end_p95": 71.27
+  }
+}

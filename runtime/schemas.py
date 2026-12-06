@@ -1,0 +1,91 @@
+"""Shared immutable interface contracts for EQlizer v3.1.
+
+Frozen on Day 1 Hour 1 so all four parallel lanes (ML, Audio/Streaming, Data/Eval,
+Safety/UI) can develop and test independently without integration drift.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+ActionType = Literal[
+    "continue",
+    "slow down and empathise",
+    "offer a restructuring option",
+    "hand off to a human agent",
+    "BLOCK_OUTSIDE_CALLING_WINDOW",
+    "NO_INFERENCE_HUMAN_QUEUE",
+]
+
+QueueTier = Literal["NONE", "TIER1_URGENT_DISTRESS", "TIER2_LOW_SNR_QA"]
+LoanType = Literal["general_recovery", "microfinance_loan"]
+
+STATE_NAMES: tuple[str, ...] = (
+    "calm_cooperative",
+    "stressed",
+    "angry",
+    "resigned",
+    "distressed",
+)
+
+SAFE_AFTER_LATCH: frozenset[str] = frozenset(
+    {
+        "hand off to a human agent",
+        "BLOCK_OUTSIDE_CALLING_WINDOW",
+        "NO_INFERENCE_HUMAN_QUEUE",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ConsentFlags:
+    """Granular DPDP-aligned itemised consent flags (recording != affect analysis)."""
+
+    recording: bool = True
+    affect_analysis: bool = True
+    training: bool = False
+    notice_version_id: str = "IVR-EN-HI-v1.0"
+
+
+@dataclass(frozen=True)
+class GateContext:
+    """Per-turn call & regulatory context passed into SafetyGate."""
+
+    call_id: str
+    borrower_token: str
+    loan_type: LoanType = "general_recovery"
+    ist_hour: float = 11.0
+    dpd_bucket: int = 45
+    hardship_eligible: bool = True
+    consent: ConsentFlags = field(default_factory=ConsentFlags)
+
+
+@dataclass(frozen=True)
+class WindowObservation:
+    """1 Hz acoustic perception output emitted by the inference pipeline."""
+
+    t_sec: float
+    voiced_ratio: float
+    pause_ratio: float
+    snr_db: float
+    arousal: float
+    valence: float
+    probs: tuple[float, float, float, float, float]
+    latency_ms: float = 0.0
+    mono_bleed_warning: bool = False
+
+
+@dataclass(frozen=True)
+class GateDecision:
+    """Deterministic action & audit record emitted by SafetyGate."""
+
+    action: ActionType
+    reason_codes: tuple[str, ...]
+    latched_in_call: bool
+    account_locked_sqlite: bool
+    queue_tier: QueueTier
+    uncertainty_badge: bool
+    crm_staged_action: str | None = None
+    clarification_cue: str | None = None
+    policy_eligibility_check_required: bool = False
+    deescalation_windows_active: int = 0

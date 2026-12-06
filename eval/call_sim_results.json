@@ -1,0 +1,11 @@
+{
+  "split": "test",
+  "tau_distress": 0.45,
+  "n_distress_calls": 12,
+  "n_non_distress_calls": 12,
+  "call_level_distress_recall": 0.5,
+  "call_level_false_handoff_rate": 0.3333,
+  "median_time_to_latch_sec": 1.35,
+  "uncertainty_abstention_rate": 0.2225,
+  "note": "Synthetic crossfaded RAVDESS/CREMA-D calls; uncut multi-turn Indian call FAR reported separately."
+}

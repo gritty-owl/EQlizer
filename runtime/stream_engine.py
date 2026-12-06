@@ -1,0 +1,186 @@
+"""End-to-End 1 Hz Offline Streaming Engine for EQlizer v3.1.
+
+Wires RingBuffer8k -> SobbingSafeVADTracker -> PriorClampedNormaliser ->
+pluggable Acoustic Backend (Stub / ONNX FP32) -> 3-Window Causal EMA (reset on call_id) ->
+SafetyGate v3.1 -> DPDPAuditStore & ActionDispatcher.
+"""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+
+import numpy as np
+
+from runtime.audio_dsp import RingBuffer8k, SobbingSafeVADTracker, SR_8K
+from runtime.audit_store import DPDPAuditStore
+from runtime.dispatcher import ActionDispatcher, HandoffPacket
+from runtime.normaliser import PriorClampedNormaliser
+from runtime.policy_engine import GateConfig, SafetyGate
+from runtime.schemas import GateContext, GateDecision, WindowObservation
+
+
+class StubAcousticPredictor:
+    """Deterministic acoustic-only Day-1 walking-skeleton predictor (replaced by ONNX on Day 3).
+
+    Uses pure pitch/energy/spectral cues (zero ASR) so the walking skeleton responds
+    meaningfully to quiet calm speech vs loud stressed/tremor speech on Day 1.
+    """
+
+    def predict(
+        self,
+        win_8k: np.ndarray,
+        win_16k: np.ndarray,
+        norm_feat_93: np.ndarray,
+    ) -> tuple[float, float, tuple[float, float, float, float, float]]:
+        rms = float(np.sqrt(np.mean(win_8k * win_8k) + 1e-12))
+        zcr = float(np.mean(np.abs(np.diff(np.signbit(win_8k)))))
+        # Short-term amplitude modulation proxy for vocal tremor/sob burstiness
+        frames = win_8k.reshape(25, -1)
+        f_rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+        mod_cv = float(np.std(f_rms) / max(np.mean(f_rms), 1e-5))
+
+        arousal = float(np.clip((rms - 0.06) * 5.0 + (zcr - 0.12) * 2.0, -0.95, 0.95))
+        valence = float(np.clip(0.35 - 0.9 * max(mod_cv - 0.55, 0.0) - 0.6 * max(arousal - 0.35, 0.0), -0.95, 0.85))
+
+        # Construct smooth 5-class logits from acoustic energy + tremor modulation
+        logits = np.array(
+            [
+                1.8 - 2.0 * max(arousal, 0.0) - 1.5 * max(mod_cv - 0.6, 0.0),      # calm_cooperative
+                0.6 + 1.6 * max(arousal, 0.0) - 0.8 * max(mod_cv - 0.9, 0.0),      # stressed
+                0.2 + 2.2 * max(arousal - 0.35, 0.0),                              # angry
+                0.3 + 1.5 * max(-arousal - 0.25, 0.0),                             # resigned
+                0.1 + 2.8 * max(mod_cv - 0.65, 0.0) + 1.2 * max(-valence - 0.3, 0.0),  # distressed
+            ],
+            dtype=np.float64,
+        )
+        logits -= np.max(logits)
+        exp_l = np.exp(logits)
+        probs = exp_l / np.sum(exp_l)
+        return arousal, valence, tuple(float(p) for p in probs)
+
+
+@dataclass
+class StepOutput:
+    observation: WindowObservation
+    decision: GateDecision
+    handoff_packet: HandoffPacket | None
+    display_action: str
+
+
+class StreamingSession:
+    """Per-call stateful 1 Hz streaming session with 5 s UI anti-flicker hold."""
+
+    def __init__(
+        self,
+        ctx: GateContext,
+        audit_store: DPDPAuditStore,
+        predictor=None,
+        egemaps_extractor=None,
+        normaliser_priors=None,
+        gate_cfg: GateConfig | None = None,
+        ema_alpha: float = 0.45,
+        ui_hold_sec: float = 5.0,
+    ) -> None:
+        self.ctx = ctx
+        self.audit_store = audit_store
+        self.dispatcher = ActionDispatcher(audit_store)
+        self.ring = RingBuffer8k()
+        self.vad = SobbingSafeVADTracker(sr=SR_8K)
+        self.normaliser = PriorClampedNormaliser(priors=normaliser_priors)
+        self.predictor = predictor or StubAcousticPredictor()
+        self.egemaps_extractor = egemaps_extractor
+        self.gate = SafetyGate(
+            cfg=gate_cfg,
+            account_locked=audit_store.is_account_locked(ctx.borrower_token),
+        )
+        self.ema_alpha = ema_alpha
+        self.ui_hold_sec = ui_hold_sec
+        self._ema_a: float | None = None
+        self._ema_v: float | None = None
+        self._ema_p: np.ndarray | None = None
+        self._t_sec: float = 0.0
+        self._last_ui_action: str = "continue"
+        self._last_ui_change_t: float = -999.0
+
+    def withdraw_consent_now(self) -> None:
+        """DPDP §6(4) live mid-call consent kill-switch: zeros RAM & disables inference."""
+        from dataclasses import replace
+
+        self.ring.flush()
+        self.ctx = replace(
+            self.ctx,
+            consent=replace(self.ctx.consent, affect_analysis=False),
+        )
+
+    def step_1s(self, chunk_8k: np.ndarray, mono_bleed_warning: bool = False) -> StepOutput:
+        t0 = time.perf_counter()
+        self._t_sec += 1.0
+        if not self.ctx.consent.affect_analysis:
+            self.ring.flush()
+            obs = WindowObservation(
+                t_sec=self._t_sec,
+                voiced_ratio=0.0,
+                pause_ratio=1.0,
+                snr_db=0.0,
+                arousal=0.0,
+                valence=0.0,
+                probs=(1.0, 0.0, 0.0, 0.0, 0.0),
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                mono_bleed_warning=mono_bleed_warning,
+            )
+            dec = self.gate.decide(obs, self.ctx)
+            self.audit_store.log_decision(self.ctx, dec)
+            return StepOutput(obs, dec, None, dec.action)
+
+        self.ring.push(chunk_8k)
+        win_8k, win_16k = self.ring.get_window()
+        vad_m = self.vad.analyze_window(win_8k)
+
+        if self.egemaps_extractor is not None:
+            raw_88 = self.egemaps_extractor.extract(win_8k)
+        else:
+            raw_88 = np.zeros(88, dtype=np.float32)
+        norm_93 = self.normaliser.transform(raw_88, is_voiced=(vad_m.voiced_ratio >= 0.15))
+
+        a_raw, v_raw, p_raw = self.predictor.predict(win_8k, win_16k, norm_93)
+        p_arr = np.asarray(p_raw, dtype=np.float64)
+
+        if self._ema_a is None or not math.isfinite(self._ema_a):
+            self._ema_a, self._ema_v, self._ema_p = a_raw, v_raw, p_arr
+        else:
+            al = self.ema_alpha
+            self._ema_a = al * a_raw + (1.0 - al) * self._ema_a
+            self._ema_v = al * v_raw + (1.0 - al) * self._ema_v
+            self._ema_p = al * p_arr + (1.0 - al) * self._ema_p
+            self._ema_p = self._ema_p / max(float(np.sum(self._ema_p)), 1e-9)
+
+        lat_ms = (time.perf_counter() - t0) * 1000.0
+        obs = WindowObservation(
+            t_sec=self._t_sec,
+            voiced_ratio=vad_m.voiced_ratio,
+            pause_ratio=vad_m.pause_ratio,
+            snr_db=vad_m.snr_db,
+            arousal=float(np.clip(self._ema_a, -1.0, 1.0)),
+            valence=float(np.clip(self._ema_v, -1.0, 1.0)),
+            probs=tuple(float(x) for x in self._ema_p),
+            latency_ms=lat_ms,
+            mono_bleed_warning=mono_bleed_warning,
+        )
+        dec = self.gate.decide(obs, self.ctx)
+        self.audit_store.log_decision(self.ctx, dec, legal_hold=dec.account_locked_sqlite)
+
+        # 5 s anti-flicker hold for non-latched UI actions (latches bypass hold immediately!)
+        if dec.latched_in_call or dec.action in ("BLOCK_OUTSIDE_CALLING_WINDOW", "NO_INFERENCE_HUMAN_QUEUE"):
+            display_act = dec.action
+            self._last_ui_action = display_act
+            self._last_ui_change_t = self._t_sec
+        elif dec.action != self._last_ui_action and (self._t_sec - self._last_ui_change_t) >= self.ui_hold_sec:
+            display_act = dec.action
+            self._last_ui_action = display_act
+            self._last_ui_change_t = self._t_sec
+        else:
+            display_act = self._last_ui_action
+
+        pkt = self.dispatcher.build_handoff_packet(self.ctx, obs, dec) if dec.latched_in_call else None
+        return StepOutput(obs, dec, pkt, display_act)

@@ -1,0 +1,31 @@
+# Environments & Python caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.hypothesis/
+
+# Raw volunteer audio & local databases (NEVER commit raw audio or PII!)
+local_audio/
+data/raw/
+*.wav
+*.mp3
+*.amr
+*.flac
+*.db
+*.db-wal
+*.db-shm
+
+# Allow small pre-encoded synthetic/consented demo clips only if explicitly staged
+!demo/wavs/README.md
+
+# Large model checkpoints & feature caches
+*.onnx
+*.pt
+*.pth
+*.npz
+!data/processed/README.md
+archive.zip
+models/
+data/processed/manifest_frozen.csv
+.skills/
