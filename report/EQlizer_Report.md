@@ -69,11 +69,11 @@ Model scores **never** select actions. `SafetyGate` (`runtime/policy_engine.py`,
 |---:|---|---|---|---|
 | 1a | **Arousal CCC** | **`0.5804`** (Dual-Branch: **`0.5940`**) | `CREMA-D + RAVDESS` (`n=1,217`, 18 unseen speakers, 8 kHz `G.711 A-law`) | `eGeMAPS+Ridge`: `0.4996` (`+0.081`) |
 | 1b | **Valence CCC** | **`0.4498`** | `CREMA-D + RAVDESS` (`n=1,217`, 18 unseen speakers, 8 kHz `G.711 A-law`) | `eGeMAPS+Ridge`: `0.3196` (`+0.130`) |
-| 2 | **Discrete 5-Class UAR** | **`0.4499`** (95% spk CI: `[0.3908, 0.4969]`) | `CREMA-D + RAVDESS` (`n=1,217`, 18 unseen speakers) | `eGeMAPS+LogReg`: `0.4666` |
-| 3 | **Content-Invariance Ablation** | Matched-text UAR **`0.4559`** (`+0.2449` vs text); Time-reversed Arousal **$r = 0.8726$**; 12-way probe `0.2031` (`2.44×` chance) | `CREMA-D` matched-text (`n=192`, 12 sentences) | Text-only: `0.2110` · Chance: `0.0833` |
+| 2 | **Discrete 5-Class UAR** | **`0.4499`** (`CREMA-D+RAVDESS`, CI `[0.391, 0.497]`); **`0.2884`** zero-shot Indian EN+HI (`G.711 A-law`, CI `[0.224, 0.348]`, `distressed=0.406`, Dual-Branch `0.531`) | `CREMA-D+RAVDESS` (`n=1,217`) + Consented Indian (`n=148`, 7 spk) | `eGeMAPS+LogReg`: `0.4666` (public) |
+| 3 | **Content-Invariance Ablation** | `CREMA-D` matched-text UAR **`0.4559`** (`+0.2449` vs text), Arousal $r = 0.8726$; Indian matched-text (`n=140`) `0.2929`, contradiction distress recall **`0.5000`**, Arousal $r = 0.7407$ | `CREMA-D` (`n=192`) + Indian (`n=148`) | Text-only: `0.2110` · Chance: `0.0833` / `0.2000` |
 | 4 | **PTP Commitment Credibility (Stretch)** | **not attempted** *(gated per `DECISIONS.md`)* | — | — |
 | 5 | **Distress Recall @ Call-Level FAR** | **`50.0%` recall @ `43.8%` FAR** (`5.5 s` median latch; `29.6%` abstention; val-tuned `tau=0.35, k=3, n=5`) | Crossfaded held-out calls (`n=32`, 8–16 dB noise) | Unweighted frame softmax |
-| 6 | **Demographic Fairness Gaps ($\Delta_{\max}$ UAR)** | **Gender $\Delta_{\max} = 0.0474$** (`8F / 10M`); **Age (`18–30 / 31–50 / 50+`) $\Delta_{\max} = 0.0677$** | Speaker-cluster bootstrap 95% CIs | Reported across all subgroups |
+| 6 | **Demographic Fairness Gaps ($\Delta_{\max}$ UAR)** | **Gender:** `0.0474` (public), **`0.0131`** (Indian); **Age:** `0.0677` (`18–30/31–50/50+`); **Language (EN vs HI):** **`0.0018`** (`G.711`) / **`0.0286`** (`AMR-NB`) | Speaker-cluster bootstrap 95% CIs | Reported across all subgroups |
 | 7 | **Streaming CPU Latency (`1 Hz`)** | **`p50 = 46.8 ms`, `p95 = 55.5 ms`**, `max = 70.8 ms` (`0.0467` core-s/call-s $\approx$ **958 concurrent calls / 64-core CPU**) | 295 continuous 1 Hz chunks (`i5-13450HX`) | `WavLM-Base` L0–L6 FP32: `1,867.3 ms` (killed) |
 
 ---

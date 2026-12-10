@@ -79,6 +79,21 @@ def _load_heldout_test_clips() -> list[dict]:
     return out
 
 
+@st.cache_data
+def _load_indian_test_clips() -> list[dict]:
+    meta = ROOT / "local_audio" / "meta.csv"
+    if not meta.exists():
+        return []
+    out = []
+    with meta.open("r", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            wav_p = ROOT / r["wav_path"]
+            if wav_p.exists():
+                r["abs_wav_path"] = str(wav_p)
+                out.append(r)
+    return out
+
+
 def _load_and_degrade_wav(wav_path: str, codec_mode: str, repeat_for_call: int = 3) -> np.ndarray:
     x, sr = sf.read(wav_path, dtype="float32", always_2d=False)
     if x.ndim == 2:
@@ -128,6 +143,7 @@ def main() -> None:
     cached_mode = "--cached" in sys.argv
     predictor, eg_ext, priors, model_label = _load_runtime_stack()
     heldout_clips = _load_heldout_test_clips()
+    indian_clips = _load_indian_test_clips()
 
     st.title("EQlizer v3.1 — Voice-Only Affect & Fail-Closed Distress Guardrail")
     st.caption(f"Active Engine: **{model_label}** | Zero-ASR Runtime (AST-Enforced)")
@@ -144,11 +160,22 @@ def main() -> None:
         loan_type = st.selectbox("Loan Type (Calling Window)", ["general_recovery", "microfinance_loan"])
         ist_hour = st.slider("Current IST Hour", 0.0, 23.5, 11.5, 0.5)
         dpd_bucket = st.selectbox("DPD Bucket", [30, 60, 88])
+        hardship_eligible = st.checkbox("Borrower Eligible for Restructuring Policy", value=True)
         consent_affect = st.checkbox("Borrower Granted Tone-Safety Consent", value=True)
 
-        source_mode = st.radio("Audio Source", ["Held-Out RAVDESS Test Actors (21–24)", "Synthetic Stress Scenario"])
+        source_mode = st.radio(
+            "Audio Source",
+            ["Consented Indian Set (EN + HI, 148 clips)", "Held-Out RAVDESS Test Actors (21–24)", "Synthetic Stress Scenario"],
+        )
         selected_clip = None
-        if source_mode == "Held-Out RAVDESS Test Actors (21–24)" and heldout_clips:
+        if source_mode == "Consented Indian Set (EN + HI, 148 clips)" and indian_clips:
+            target_state = st.selectbox("Filter Indian Elicited State", list(STATE_NAMES))
+            matching = [c for c in indian_clips if c["elicited_state"] == target_state][:30]
+            clip_labels = [f"{c['speaker_token']} ({c['language']}, {c['clip_type']}) — {c['prompt_id']} [{c['clip_name']}]" for c in matching]
+            pick = st.selectbox("Select Indian Clip", clip_labels)
+            chosen = matching[clip_labels.index(pick)]
+            selected_clip = {"wav_path": chosen["abs_wav_path"]}
+        elif source_mode == "Held-Out RAVDESS Test Actors (21–24)" and heldout_clips:
             target_state = st.selectbox("Filter Held-Out Ground-Truth State", list(STATE_NAMES))
             matching = [c for c in heldout_clips if c["state_label"] == target_state][:20]
             clip_labels = [f"{c['speaker_id']} ({c['gender']}) — {c['raw_emotion']} [{c['clip_id']}]" for c in matching]
@@ -186,6 +213,7 @@ def main() -> None:
             loan_type=loan_type,
             ist_hour=ist_hour,
             dpd_bucket=dpd_bucket,
+            hardship_eligible=hardship_eligible,
             consent=ConsentFlags(recording=True, affect_analysis=consent_affect),
         )
         sess = StreamingSession(
@@ -237,6 +265,8 @@ def main() -> None:
                 st.error(f"PROTECTED MODE LATCHED — Action: **{dec.action.upper()}** (`{', '.join(dec.reason_codes)}`)")
             elif dec.uncertainty_badge:
                 st.warning(f"LOW AUDIO CLARITY — Action: **{last_out.display_action}** (`R-UNCERTAIN-AUDIO`)")
+            elif last_out.display_action == "offer a restructuring option":
+                st.info(f"HARDSHIP SIGNAL — Action: **{last_out.display_action}** (`{', '.join(dec.reason_codes)}`)")
             elif last_out.display_action == "slow down and empathise":
                 st.warning(f"DE-ESCALATE — Action: **{last_out.display_action}** (`{', '.join(dec.reason_codes)}`)")
             else:
@@ -270,8 +300,29 @@ def main() -> None:
                 if b2.button("Dismiss False Latch (Log QA Dispute)"):
                     res = sess.dispatcher.dismiss_false_latch(ctx, dec, dispute_reason="Agent verified borrower calm")
                     st.info(f"Logged `{res['logged_code']}` | Cleared uncertainty hold: `{res['cleared_uncertainty_hold']}`")
+            elif dec.action == "offer a restructuring option":
+                st.markdown(
+                    f"**Trigger:** `R-HARDSHIP` (`resigned` — non-latched)  \n"
+                    f"**DPD Bucket:** `{ctx.dpd_bucket}` | **Policy Eligible:** `{ctx.hardship_eligible}`  \n"
+                    f"**Staged Action:** `{dec.crm_staged_action}`  \n"
+                    f"**Policy Check Required:** `{dec.policy_eligibility_check_required}`"
+                )
+                if st.button("Confirm Policy-Checked Hardship Action"):
+                    endpoint = (
+                        "POST /crm/surface-approved-restructuring-options"
+                        if ctx.hardship_eligible
+                        else "POST /crm/log-hardship-credit-review"
+                    )
+                    st.success(f"Executed `{endpoint}` for `{ctx.borrower_token}`")
+            elif dec.deescalation_windows_active > 0:
+                st.markdown(
+                    f"**Active De-Escalation Monitor (`angry`/`stressed`):**  \n"
+                    f"Voiced windows without `>= 0.10` arousal drop: **`{dec.deescalation_windows_active} / 25`**"
+                )
+                st.progress(min(dec.deescalation_windows_active / 25.0, 1.0))
+                st.caption("Escalates to `R-DEESCALATION-FAILED` handoff if borrower does not de-escalate by window 25.")
             else:
-                st.caption("No distress handoff staged for this call.")
+                st.caption("No CRM handoff or hardship action staged for this call.")
 
     with tab2:
         st.subheader("1 Hz Acoustic Affect Trace & Latency Telemetry")

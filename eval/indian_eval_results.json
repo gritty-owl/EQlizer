@@ -1,0 +1,80 @@
+{
+  "g711_alaw_8k": {
+    "n_clips": 148,
+    "n_speakers": 7,
+    "tier0_uar_5class": 0.2884,
+    "tier0_uar_speaker_ci95": [
+      0.2242,
+      0.3475
+    ],
+    "tier0_per_class_recall": {
+      "calm_cooperative": 0.5,
+      "stressed": 0.3214,
+      "angry": 0.0357,
+      "resigned": 0.1786,
+      "distressed": 0.4062
+    },
+    "dual_branch_uar_5class": 0.2571,
+    "dual_branch_per_class_recall": {
+      "calm_cooperative": 0.2188,
+      "stressed": 0.3929,
+      "angry": 0.1071,
+      "resigned": 0.0357,
+      "distressed": 0.5312
+    },
+    "matched_text_140_uar": 0.2929,
+    "contradiction_8_accuracy": 0.375,
+    "contradiction_distress_recall": 0.5,
+    "time_reversed_arousal_r": 0.7407,
+    "abstention_rate": 0.0405,
+    "language_fairness": {
+      "EN_uar": 0.2875,
+      "HI_uar": 0.2893,
+      "delta": 0.0018
+    },
+    "gender_fairness": {
+      "M_uar": 0.2869,
+      "F_uar": 0.3,
+      "delta": 0.0131
+    }
+  },
+  "amrnb_4.75k_babble10db": {
+    "n_clips": 148,
+    "n_speakers": 7,
+    "tier0_uar_5class": 0.2554,
+    "tier0_uar_speaker_ci95": [
+      0.1804,
+      0.325
+    ],
+    "tier0_per_class_recall": {
+      "calm_cooperative": 0.0,
+      "stressed": 0.4643,
+      "angry": 0.1429,
+      "resigned": 0.1071,
+      "distressed": 0.5625
+    },
+    "dual_branch_uar_5class": 0.2491,
+    "dual_branch_per_class_recall": {
+      "calm_cooperative": 0.0,
+      "stressed": 0.5357,
+      "angry": 0.1071,
+      "resigned": 0.0714,
+      "distressed": 0.5312
+    },
+    "matched_text_140_uar": 0.2714,
+    "contradiction_8_accuracy": 0.0,
+    "contradiction_distress_recall": 0.0,
+    "time_reversed_arousal_r": 0.6722,
+    "abstention_rate": 0.0408,
+    "language_fairness": {
+      "EN_uar": 0.2696,
+      "HI_uar": 0.2411,
+      "delta": 0.0286
+    },
+    "gender_fairness": {
+      "M_uar": 0.25,
+      "F_uar": 0.3,
+      "delta": 0.05
+    }
+  }
+}

@@ -6,7 +6,7 @@ opensmile>=2.5
 onnxruntime>=1.18
 torch>=2.2
 transformers>=4.41
-hypothesis>=6.100
+hypothesis==6.130.0
 pytest>=8.0
 streamlit>=1.36
 pandas==2.2.3
