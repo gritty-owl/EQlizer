@@ -78,8 +78,30 @@ def _load_heldout_test_clips() -> list[dict]:
     out = []
     with manifest.open("r", encoding="utf-8") as f:
         for r in csv.DictReader(f):
-            if r["split"] == "test" and Path(r["wav_path"]).exists():
+            if r["split"] == "test" and r.get("corpus") != "IITKGP-SEHSC" and Path(r["wav_path"]).exists():
                 out.append(r)
+    return out
+
+
+@st.cache_data
+def _load_iitkgp_test_clips() -> list[dict]:
+    """Load strictly unseen IITKGP-SEHSC Hindi test clips (4 speakers: 2M + 2F)."""
+    manifest = ROOT / "data" / "processed" / "manifest_frozen.csv"
+    out: list[dict] = []
+    if manifest.exists():
+        with manifest.open("r", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if r.get("corpus") == "IITKGP-SEHSC" and r["split"] == "test" and Path(r["wav_path"]).exists():
+                    out.append(r)
+    if not out:
+        iit_root = ROOT / "data" / "raw" / "iitkgp_sehsc"
+        if iit_root.exists():
+            from dataclasses import asdict
+            from data.splits import build_iitkgp_records
+
+            for rec in build_iitkgp_records(iit_root):
+                if rec.split == "test" and Path(rec.wav_path).exists():
+                    out.append(asdict(rec))
     return out
 
 
@@ -113,11 +135,13 @@ def _load_operating_point() -> tuple[GateConfig, dict]:
         data = json.loads(p.read_text(encoding="utf-8"))
         sel = data.get("selected_val_operating_point", {})
         test_res = data.get("held_out_test_result", {})
+        tau_val = float(sel.get("tau", 0.55))
         cfg = GateConfig(
-            tau_distress=float(sel.get("tau", 0.55)),
+            tau_distress=tau_val,
             tau_hi=float(sel.get("tau_hi", 0.85)),
             k_hits=int(sel.get("k", 3)),
             n_window=int(sel.get("n", 5)),
+            quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau_val, 0.30))),
         )
         return cfg, test_res
     return GateConfig(), {}
@@ -254,6 +278,7 @@ def main() -> None:
     )
     heldout_clips = [] if cli_cached else _load_heldout_test_clips()
     indian_clips = [] if cli_cached else _load_indian_test_clips()
+    iitkgp_clips = [] if cli_cached else _load_iitkgp_test_clips()
 
     st.title("EQlizer v3.1 — Voice-Only Affect & Fail-Closed Distress Guardrail")
     st.caption(
@@ -293,7 +318,12 @@ def main() -> None:
         else:
             source_mode = st.radio(
                 "Audio Source",
-                ["Consented Indian Set (EN + HI, 148 clips)", "Held-Out RAVDESS Test Actors (21–24)", "Synthetic Stress Scenario"],
+                [
+                    "Consented Indian Set (EN + HI, 148 clips)",
+                    "Held-Out IITKGP-SEHSC Hindi Test (2M+2F)",
+                    "Held-Out EN Test (CREMA-D + RAVDESS)",
+                    "Synthetic Stress Scenario",
+                ],
             )
             if source_mode == "Consented Indian Set (EN + HI, 148 clips)" and indian_clips:
                 target_state = st.selectbox("Filter Indian Elicited State", list(STATE_NAMES))
@@ -302,7 +332,21 @@ def main() -> None:
                 pick = st.selectbox("Select Indian Clip", clip_labels)
                 chosen = matching[clip_labels.index(pick)]
                 selected_clip = {"wav_path": chosen["abs_wav_path"]}
-            elif source_mode == "Held-Out RAVDESS Test Actors (21–24)" and heldout_clips:
+            elif source_mode == "Held-Out IITKGP-SEHSC Hindi Test (2M+2F)" and iitkgp_clips:
+                avail_emos = sorted({c["raw_emotion"] for c in iitkgp_clips})
+                pref_order = [e for e in ("sad", "fearful", "angry", "disgust", "neutral", "happy") if e in avail_emos]
+                target_emo = st.selectbox("Filter Hindi Raw Emotion", pref_order or avail_emos)
+                emo_matches = [c for c in iitkgp_clips if c["raw_emotion"] == target_emo]
+                spk_opts = ["All"] + sorted({f"{c['speaker_id']} ({c['gender']})" for c in emo_matches})
+                spk_pick = st.selectbox("Filter Unseen Hindi Speaker", spk_opts)
+                if spk_pick != "All":
+                    spk_id_filter = spk_pick.split(" ")[0]
+                    emo_matches = [c for c in emo_matches if c["speaker_id"] == spk_id_filter]
+                matching = emo_matches[:30]
+                clip_labels = [f"{c['speaker_id']} ({c['gender']}, HI) — {c['raw_emotion']} [{c['clip_id']}]" for c in matching]
+                pick = st.selectbox("Select IITKGP Hindi Clip", clip_labels)
+                selected_clip = matching[clip_labels.index(pick)]
+            elif source_mode == "Held-Out EN Test (CREMA-D + RAVDESS)" and heldout_clips:
                 target_state = st.selectbox("Filter Held-Out Ground-Truth State", list(STATE_NAMES))
                 matching = [c for c in heldout_clips if c["state_label"] == target_state][:20]
                 clip_labels = [f"{c['speaker_id']} ({c['gender']}) — {c['raw_emotion']} [{c['clip_id']}]" for c in matching]
