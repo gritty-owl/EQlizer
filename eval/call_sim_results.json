@@ -7,11 +7,11 @@
   "quad_min_p_distress": 0.5,
   "n_distress_calls": 30,
   "n_non_distress_calls": 30,
-  "call_level_distress_recall": 0.1667,
-  "call_level_false_handoff_rate": 0.0,
+  "call_level_distress_recall": 0.1333,
+  "call_level_false_handoff_rate": 0.0333,
   "premature_pre_onset_latch_rate": 0.0,
   "non_distress_reason_locks": 0,
-  "median_time_to_latch_sec": 5.95,
-  "uncertainty_abstention_rate": 0.1196,
+  "median_time_to_latch_sec": 5.5,
+  "uncertainty_abstention_rate": 0.0978,
   "note": "Sample-accurate crossfaded onset tracking; premature pre-onset latches excluded from TPs."
 }

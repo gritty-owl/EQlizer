@@ -311,6 +311,8 @@ def build_iitkgp_records(
     - Speaker-disjoint 4 train / 2 val / 4 test split (no speaker overlap).
     """
     root = Path(iitkgp_root)
+    if (root / "IITKGP-SEHSC").is_dir() and not (root / "1").is_dir():
+        root = root / "IITKGP-SEHSC"
     if not root.exists():
         return []
 

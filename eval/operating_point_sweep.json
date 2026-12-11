@@ -6,11 +6,11 @@
       "k": 3,
       "n": 5,
       "quad_min_p_distress": 0.5,
-      "val_recall": 0.1667,
+      "val_recall": 0.2917,
       "val_far": 0.0417,
       "val_premature_fp_rate": 0.0,
-      "val_alert_precision_pct": 5.74,
-      "val_net_value_inr_per_10k": 65300.0
+      "val_alert_precision_pct": 9.63,
+      "val_net_value_inr_per_10k": 102800.0
     },
     {
       "tau": 0.5,
@@ -18,11 +18,11 @@
       "k": 4,
       "n": 6,
       "quad_min_p_distress": 0.5,
-      "val_recall": 0.1667,
+      "val_recall": 0.2917,
       "val_far": 0.0417,
       "val_premature_fp_rate": 0.0,
-      "val_alert_precision_pct": 5.74,
-      "val_net_value_inr_per_10k": 65300.0
+      "val_alert_precision_pct": 9.63,
+      "val_net_value_inr_per_10k": 102800.0
     },
     {
       "tau": 0.5,
@@ -30,11 +30,11 @@
       "k": 5,
       "n": 7,
       "quad_min_p_distress": 0.5,
-      "val_recall": 0.1667,
+      "val_recall": 0.2917,
       "val_far": 0.0417,
       "val_premature_fp_rate": 0.0,
-      "val_alert_precision_pct": 5.74,
-      "val_net_value_inr_per_10k": 65300.0
+      "val_alert_precision_pct": 9.63,
+      "val_net_value_inr_per_10k": 102800.0
     },
     {
       "tau": 0.5,
@@ -42,11 +42,11 @@
       "k": 3,
       "n": 5,
       "quad_min_p_distress": 0.5,
-      "val_recall": 0.1667,
+      "val_recall": 0.2917,
       "val_far": 0.0417,
       "val_premature_fp_rate": 0.0,
-      "val_alert_precision_pct": 5.74,
-      "val_net_value_inr_per_10k": 65300.0
+      "val_alert_precision_pct": 9.63,
+      "val_net_value_inr_per_10k": 102800.0
     },
     {
       "tau": 0.5,
@@ -54,11 +54,11 @@
       "k": 4,
       "n": 6,
       "quad_min_p_distress": 0.5,
-      "val_recall": 0.1667,
+      "val_recall": 0.2917,
       "val_far": 0.0417,
       "val_premature_fp_rate": 0.0,
-      "val_alert_precision_pct": 5.74,
-      "val_net_value_inr_per_10k": 65300.0
+      "val_alert_precision_pct": 9.63,
+      "val_net_value_inr_per_10k": 102800.0
     }
   ],
   "selected_val_operating_point": {
@@ -67,11 +67,11 @@
     "k": 3,
     "n": 5,
     "quad_min_p_distress": 0.5,
-    "val_recall": 0.1667,
+    "val_recall": 0.2917,
     "val_far": 0.0417,
     "val_premature_fp_rate": 0.0,
-    "val_alert_precision_pct": 5.74,
-    "val_net_value_inr_per_10k": 65300.0
+    "val_alert_precision_pct": 9.63,
+    "val_net_value_inr_per_10k": 102800.0
   },
   "held_out_test_result": {
     "split": "test",
@@ -82,23 +82,23 @@
     "quad_min_p_distress": 0.5,
     "n_distress_calls": 30,
     "n_non_distress_calls": 30,
-    "call_level_distress_recall": 0.1667,
-    "call_level_false_handoff_rate": 0.0,
+    "call_level_distress_recall": 0.1333,
+    "call_level_false_handoff_rate": 0.0333,
     "premature_pre_onset_latch_rate": 0.0,
     "non_distress_reason_locks": 0,
-    "median_time_to_latch_sec": 5.95,
-    "uncertainty_abstention_rate": 0.1196,
+    "median_time_to_latch_sec": 5.5,
+    "uncertainty_abstention_rate": 0.0978,
     "note": "Sample-accurate crossfaded onset tracking; premature pre-onset latches excluded from TPs.",
-    "effective_call_far_incl_premature": 0.0,
+    "effective_call_far_incl_premature": 0.0333,
     "held_out_bfsi_roi_10k": {
-      "true_catches": 25.0,
-      "false_handoffs": 0.0,
-      "alert_precision_pct": 100.0,
-      "escalation_savings_inr": 50010.0,
-      "false_handoff_review_cost_inr": 0.0,
-      "net_value_inr": 85010.0,
-      "breakeven_inr_per_true_catch": 0.0,
-      "breakeven_r_prevent_pct": 0.0
+      "true_catches": 20.0,
+      "false_handoffs": 328.0,
+      "alert_precision_pct": 5.75,
+      "escalation_savings_inr": 39990.0,
+      "false_handoff_review_cost_inr": 15744.24,
+      "net_value_inr": 59245.76,
+      "breakeven_inr_per_true_catch": 787.41,
+      "breakeven_r_prevent_pct": 3.94
     }
   }
 }

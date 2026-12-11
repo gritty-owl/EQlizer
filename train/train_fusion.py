@@ -86,15 +86,20 @@ def coarse_aware_ce_loss(
     class_weights: torch.Tensor | None = None,
     sample_weights: torch.Tensor | None = None,
     label_smoothing: float = 0.04,
+    focal_gamma: float = 0.0,
 ) -> torch.Tensor:
     """5-class CE with marginalized coarse supervision for IITKGP sad/fear (zero RMS leakage).
 
     mode_ids:
-      0 = fine_5class (standard label-smoothed weighted CE)
+      0 = fine_5class (standard label-smoothed weighted CE, optional focal modulation)
       1 = coarse_sad_resigned_distressed: -log(p_resigned + p_distressed)
       2 = coarse_fear_stressed_distressed: -log(p_stressed + p_distressed)
     """
     ce_fine = F.cross_entropy(logits, targets, reduction="none", label_smoothing=label_smoothing)
+    if focal_gamma > 0.0:
+        with torch.no_grad():
+            pt = torch.softmax(logits, dim=-1).gather(1, targets.unsqueeze(1)).squeeze(1).clamp(min=1e-6, max=1.0)
+        ce_fine = ((1.0 - pt) ** focal_gamma) * ce_fine
     probs = torch.softmax(logits, dim=-1)
     loss_sad = -torch.log((probs[:, 3] + probs[:, 4]).clamp(min=1e-7))
     loss_fear = -torch.log((probs[:, 1] + probs[:, 4]).clamp(min=1e-7))
@@ -156,6 +161,54 @@ def spec_augment_logmel(
         t0 = int(torch.randint(0, max(n_t - t_w, 1), (1,), device=mel.device).item())
         out[:, :, :, t0 : t0 + t_w] = 0.0
     return out
+
+
+def augment_egemaps_93(
+    x: torch.Tensor,
+    noise_std: float = 0.035,
+    drop_prob: float = 0.04,
+) -> torch.Tensor:
+    """Training-only Gaussian noise + light channel dropout on normalized 93-d eGeMAPS."""
+    out = x + noise_std * torch.randn_like(x)
+    if drop_prob > 0.0:
+        mask = (torch.rand_like(out[:, :88]) >= drop_prob).to(out.dtype)
+        out = torch.cat([out[:, :88] * mask, out[:, 88:]], dim=-1)
+    return out
+
+
+class ModelEMA:
+    """Exponential moving average tracker for PyTorch parameters & buffers."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.995) -> None:
+        self.decay = decay
+        self.shadow = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        d = self.decay
+        for k, v in model.state_dict().items():
+            if v.dtype.is_floating_point:
+                self.shadow[k].mul_(d).add_(v.detach(), alpha=1.0 - d)
+            else:
+                self.shadow[k].copy_(v.detach())
+
+
+def cosine_warmup_scheduler(
+    optimizer: torch.optim.Optimizer,
+    epochs: int,
+    warmup_epochs: int = 4,
+    min_lr_ratio: float = 0.02,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Linear warmup followed by cosine decay LR schedule."""
+
+    def _lr_lambda(ep: int) -> float:
+        if ep < warmup_epochs:
+            return float(ep + 1) / float(max(warmup_epochs, 1))
+        progress = float(ep - warmup_epochs) / float(max(epochs - warmup_epochs - 1, 1))
+        cos_val = 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, progress))))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cos_val
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
 
 class Tier0EGemapsMLP(nn.Module):

@@ -63,15 +63,16 @@ def generate_results_summary_table(root: Path) -> Path:
         )
     strat_gender_str = ("; " + "; ".join(strat_gender_parts)) if strat_gender_parts else ""
 
+    n_test_total = t0.get("n_test", int(t0.get("n_test_en", 0)) + int(t0.get("n_test_hi", 0)))
     md = f"""# EQlizer v3.1 — Results Summary Table (`constraints.md` §5 & §8)
 
 *Generated reproducibly via `make reproduce` on frozen speaker-independent held-out splits (`{corpora_str}`, unseen `G.711 A-law` + noise).*
 
 | # | Official Metric (`constraints.md` §5) | EQlizer Value | Test Set Used | Baseline Value |
 |---:|---|---|---|---|
-| 1a | **Arousal CCC** | **{t0_m['arousal_ccc']:.4f}** (Dual-Branch: `{db['dual_branch_metrics']['arousal_ccc']:.4f}`) | Held-out `{corpora_str}` (`n={t0['n_test']}`, {n_test_spk} unseen speakers, 8 kHz) | `eGeMAPS+Ridge`: `{b1_m['arousal_ccc']:.4f}` |
-| 1b | **Valence CCC** | **{t0_m['valence_ccc']:.4f}** | Held-out `{corpora_str}` (`n={t0['n_test']}`, {n_test_spk} unseen speakers, 8 kHz) | `eGeMAPS+Ridge`: `{b1_m['valence_ccc']:.4f}` |
-| 2 | **Discrete 5-Class UAR** | **{t0_m['uar_5class']:.4f}** (95% spk CI: `{t0_m['uar_speaker_ci95']}`) | Held-out `{corpora_str}` (`n={t0['n_test']}`, {n_test_spk} unseen speakers, 8 kHz) | `eGeMAPS+LogReg`: `{b1_m['uar_5class']:.4f}` |
+| 1a | **Arousal CCC** | **{t0_m['arousal_ccc']:.4f}** (Dual-Branch: `{db['dual_branch_metrics']['arousal_ccc']:.4f}`) | Held-out `{corpora_str}` (`n={n_test_total}`, {n_test_spk} unseen speakers, 8 kHz) | `eGeMAPS+Ridge`: `{b1_m['arousal_ccc']:.4f}` |
+| 1b | **Valence CCC** | **{t0_m['valence_ccc']:.4f}** (Dual-Branch: `{db['dual_branch_metrics']['valence_ccc']:.4f}`) | Held-out `{corpora_str}` (`n={n_test_total}`, {n_test_spk} unseen speakers, 8 kHz) | `eGeMAPS+Ridge`: `{b1_m['valence_ccc']:.4f}` |
+| 2 | **Discrete 5-Class UAR** | **Dual-Branch `{db['dual_branch_metrics']['uar_5class']:.4f}`** (CI `{db['dual_branch_metrics']['uar_speaker_ci95']}`) / Tier-0 `{t0_m['uar_5class']:.4f}` | Held-out `{corpora_str}` (`n={n_test_total}`, {n_test_spk} unseen speakers, 8 kHz) | `eGeMAPS+LogReg`: `{b1_m['uar_5class']:.4f}` |
 | 3 | **Content-Invariance Ablation** | Matched-text UAR **{inv['matched_text_ablation']['eqlizer_tier0_uar']:.4f}** (`+{inv['matched_text_ablation']['uar_gain_over_text']:.4f}` vs text); Reversed-speech Arousal $r=$ **`{inv['time_reversed_stability']['arousal_forward_vs_reversed_pearson_r']:.4f}`**; {inv['n_unique_sentences']}-way Lexical probe {pre_grl_str}`{probe_info['post_grl_probe_accuracy']:.4f}` vs `{probe_info['chance_accuracy']:.4f}` chance (`{probe_info['ratio_to_chance']}x`){bn_str} | Matched-text held-out clips (`n={inv['n_test_matched_clips']}`) | Text-only baseline: `{inv['matched_text_ablation']['text_only_baseline_uar']:.4f}` |
 | 4 | **PTP Commitment Credibility (Stretch)** | **not attempted** *(gated behind Core-Complete per `DECISIONS.md`)* | — | — |
 | 5 | **Distress Recall @ Stated Call-Level FAR** | **{cs['call_level_distress_recall']:.2%}** recall @ **{cs['call_level_false_handoff_rate']:.2%}** call-level FAR (median latch: `{cs['median_time_to_latch_sec']}s`, abstention: `{cs['uncertainty_abstention_rate']:.2%}`) | Crossfaded held-out calls (`n={cs['n_distress_calls'] + cs['n_non_distress_calls']}`, `tau={cs['tau_distress']}`) | Unweighted frame softmax (1-frame latches >80% FAR) |
@@ -101,6 +102,7 @@ if __name__ == "__main__":
             tau_hi=float(sel.get("tau_hi", 0.85)),
             k_hits=int(sel.get("k", 3)),
             n_window=int(sel.get("n", 5)),
+            quad_min_p_distress=float(sel["quad_min_p_distress"]) if "quad_min_p_distress" in sel else None,
         )
     else:
         simulate_calls_and_eval(manifest, models, root_dir / "eval" / "call_sim_results.json")

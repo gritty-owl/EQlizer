@@ -92,17 +92,17 @@ def run_operating_point_sweep(root: Path) -> dict:
     traces = _collect_val_traces(manifest, models, n_calls_per_class=n_val_per_cls, clips_per_call=8)
 
     candidates = [
-        (tau, tau_hi, k, n)
-        for tau in (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60)
-        for tau_hi in (0.55, 0.70, 0.85)
-        for (k, n) in ((3, 5), (4, 6), (5, 7))
+        (tau, tau_hi, k, n, q_min)
+        for tau in (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55)
+        for tau_hi in (0.45, 0.55, 0.70, 0.85)
+        for (k, n) in ((2, 4), (3, 5), (4, 6), (5, 7))
+        for q_min in sorted({round(tau, 2), round(max(tau, 0.30), 2)})
     ]
     sweep_rows = []
     best_cfg, best_net_val = None, -1e18
 
-    for tau, tau_hi, k, n in candidates:
+    for tau, tau_hi, k, n, q_min in candidates:
         tp, fp, prem_fp = 0, 0, 0
-        q_min = max(tau, 0.30)
         for call_type, onset_sec, obs_seq in traces:
             g = SafetyGate(cfg=GateConfig(tau_distress=tau, tau_hi=tau_hi, k_hits=k, n_window=n, quad_min_p_distress=q_min))
             ctx = GateContext(call_id="SWEEP", borrower_token="SPK_SWEEP")

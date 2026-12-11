@@ -40,22 +40,23 @@ def _load_indian_eval_rows(root: Path) -> list[dict]:
     rows: list[dict] = []
 
     meta_csv = root / "local_audio" / "meta.csv"
-    with meta_csv.open("r", encoding="utf-8") as f:
-        for r in csv.DictReader(f):
-            rows.append(
-                {
-                    "source": "local_audio",
-                    "clip_id": r["clip_name"],
-                    "wav_abs": str(root / r["wav_path"]),
-                    "speaker_token": r["speaker_token"],
-                    "language": r["language"],
-                    "gender": r["gender"],  # M / F
-                    "clip_type": r["clip_type"],
-                    "prompt_id": r["prompt_id"],
-                    "elicited_state": r["elicited_state"],
-                    "binary_distress_target": 1.0 if r["elicited_state"] == "distressed" else 0.0,
-                }
-            )
+    if meta_csv.exists():
+        with meta_csv.open("r", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                rows.append(
+                    {
+                        "source": "local_audio",
+                        "clip_id": r["clip_name"],
+                        "wav_abs": str(root / r["wav_path"]),
+                        "speaker_token": r["speaker_token"],
+                        "language": r["language"],
+                        "gender": r["gender"],  # M / F
+                        "clip_type": r["clip_type"],
+                        "prompt_id": r["prompt_id"],
+                        "elicited_state": r["elicited_state"],
+                        "binary_distress_target": 1.0 if r["elicited_state"] == "distressed" else 0.0,
+                    }
+                )
 
     manifest_csv = root / "data" / "processed" / "manifest_frozen.csv"
     if manifest_csv.exists():
@@ -217,26 +218,51 @@ def run_indian_eval(root: Path) -> dict:
 
         # 1. Zero-shot local_audio (148 clips) full 5-class + binary distress metrics
         loc_mask = src_a == "local_audio"
-        loc_db_uar, loc_db_per = unweighted_average_recall(yt[loc_mask], p1[loc_mask], 5)
-        loc_t0_uar, _ = unweighted_average_recall(yt[loc_mask], p0[loc_mask], 5)
-        _, loc_lo, loc_hi = speaker_bootstrap_ci(
-            yt[loc_mask], p1[loc_mask], spk_a[loc_mask], lambda a, b: unweighted_average_recall(a, b, 5)[0], n_boot=400
-        )
-        loc_cm = confusion_matrix(yt[loc_mask], p1[loc_mask], labels=[0, 1, 2, 3, 4]).tolist()
-        loc_gt_bin = (yt[loc_mask] == 4).astype(np.int64)
-        loc_auroc = float(roc_auc_score(loc_gt_bin, bd1_a[loc_mask]))
-        loc_prauc = float(average_precision_score(loc_gt_bin, bd1_a[loc_mask]))
+        loc_sub = None
+        if np.any(loc_mask):
+            loc_db_uar, loc_db_per = unweighted_average_recall(yt[loc_mask], p1[loc_mask], 5)
+            loc_t0_uar, _ = unweighted_average_recall(yt[loc_mask], p0[loc_mask], 5)
+            _, loc_lo, loc_hi = speaker_bootstrap_ci(
+                yt[loc_mask], p1[loc_mask], spk_a[loc_mask], lambda a, b: unweighted_average_recall(a, b, 5)[0], n_boot=400
+            )
+            loc_cm = confusion_matrix(yt[loc_mask], p1[loc_mask], labels=[0, 1, 2, 3, 4]).tolist()
+            loc_gt_bin = (yt[loc_mask] == 4).astype(np.int64)
+            loc_auroc = float(roc_auc_score(loc_gt_bin, bd1_a[loc_mask]))
+            loc_prauc = float(average_precision_score(loc_gt_bin, bd1_a[loc_mask]))
 
-        mt_mask = loc_mask & (ctype_a == "matched_text")
-        co_mask = loc_mask & (ctype_a == "contradiction")
-        mt_uar, _ = unweighted_average_recall(yt[mt_mask], p1[mt_mask], 5)
-        co_acc = float(np.mean(p1[co_mask] == yt[co_mask])) if np.any(co_mask) else 0.0
-        co_dis_rec = float(np.mean((p1[co_mask] == 4)[yt[co_mask] == 4])) if np.any(co_mask & (yt == 4)) else 0.0
-        co_calm_rec = float(np.mean((p1[co_mask] == 0)[yt[co_mask] == 0])) if np.any(co_mask & (yt == 0)) else 0.0
+            mt_mask = loc_mask & (ctype_a == "matched_text")
+            co_mask = loc_mask & (ctype_a == "contradiction")
+            mt_uar, _ = unweighted_average_recall(yt[mt_mask], p1[mt_mask], 5)
+            co_acc = float(np.mean(p1[co_mask] == yt[co_mask])) if np.any(co_mask) else 0.0
+            co_dis_rec = float(np.mean((p1[co_mask] == 4)[yt[co_mask] == 4])) if np.any(co_mask & (yt == 4)) else 0.0
+            co_calm_rec = float(np.mean((p1[co_mask] == 0)[yt[co_mask] == 0])) if np.any(co_mask & (yt == 0)) else 0.0
 
-        loc_en_uar, _ = unweighted_average_recall(yt[loc_mask & (lang_a == "EN")], p1[loc_mask & (lang_a == "EN")], 5)
-        loc_hi_uar, _ = unweighted_average_recall(yt[loc_mask & (lang_a == "HI")], p1[loc_mask & (lang_a == "HI")], 5)
-        rev_r = float(pearsonr(a_db_fwd, a_db_rev).statistic)
+            loc_en_uar, _ = unweighted_average_recall(yt[loc_mask & (lang_a == "EN")], p1[loc_mask & (lang_a == "EN")], 5)
+            loc_hi_uar, _ = unweighted_average_recall(yt[loc_mask & (lang_a == "HI")], p1[loc_mask & (lang_a == "HI")], 5)
+            loc_sub = {
+                "n_clips": int(loc_mask.sum()),
+                "n_speakers": int(len(np.unique(spk_a[loc_mask]))),
+                "dual_branch_uar_5class": round(loc_db_uar, 4),
+                "dual_branch_uar_speaker_ci95": [round(loc_lo, 4), round(loc_hi, 4)],
+                "dual_branch_per_class_recall": {STATE_NAMES[k]: round(v, 4) for k, v in loc_db_per.items()},
+                "confusion_matrix_5x5": loc_cm,
+                "binary_distress_auroc": round(loc_auroc, 4),
+                "binary_distress_pr_auc": round(loc_prauc, 4),
+                "tier0_uar_5class": round(loc_t0_uar, 4),
+                "matched_text_140_uar": round(mt_uar, 4),
+                "contradiction_8_accuracy": round(co_acc, 4),
+                "contradiction_distress_recall": round(co_dis_rec, 4),
+                "contradiction_calm_recall": round(co_calm_rec, 4),
+                "language_fairness": {
+                    "EN_uar": round(loc_en_uar, 4),
+                    "HI_uar": round(loc_hi_uar, 4),
+                    "delta": round(abs(loc_en_uar - loc_hi_uar), 4),
+                },
+                "gender_fairness": _summarize_gender(
+                    yt[loc_mask], p1[loc_mask], bd1_a[loc_mask], spk_a[loc_mask], gen_a[loc_mask], n_cls=5
+                ),
+            }
+        rev_r = float(pearsonr(a_db_fwd, a_db_rev).statistic) if len(a_db_fwd) >= 3 else 0.0
 
         # 2. IITKGP-SEHSC unseen test (4 speakers: 2M + 2F) leak-free 4-class + binary distress
         iit_mask = src_a == "iitkgp_sehsc_test"
@@ -272,39 +298,19 @@ def run_indian_eval(root: Path) -> dict:
             "promoted_model": "dual_branch_fp32.onnx",
             "time_reversed_arousal_r": round(rev_r, 4),
             "abstention_rate": round(n_abstain / max(n_active, 1), 4),
-            "local_audio_148_zero_shot": {
-                "n_clips": int(loc_mask.sum()),
-                "n_speakers": int(len(np.unique(spk_a[loc_mask]))),
-                "dual_branch_uar_5class": round(loc_db_uar, 4),
-                "dual_branch_uar_speaker_ci95": [round(loc_lo, 4), round(loc_hi, 4)],
-                "dual_branch_per_class_recall": {STATE_NAMES[k]: round(v, 4) for k, v in loc_db_per.items()},
-                "confusion_matrix_5x5": loc_cm,
-                "binary_distress_auroc": round(loc_auroc, 4),
-                "binary_distress_pr_auc": round(loc_prauc, 4),
-                "tier0_uar_5class": round(loc_t0_uar, 4),
-                "matched_text_140_uar": round(mt_uar, 4),
-                "contradiction_8_accuracy": round(co_acc, 4),
-                "contradiction_distress_recall": round(co_dis_rec, 4),
-                "contradiction_calm_recall": round(co_calm_rec, 4),
-                "language_fairness": {
-                    "EN_uar": round(loc_en_uar, 4),
-                    "HI_uar": round(loc_hi_uar, 4),
-                    "delta": round(abs(loc_en_uar - loc_hi_uar), 4),
-                },
-                "gender_fairness": _summarize_gender(
-                    yt[loc_mask], p1[loc_mask], bd1_a[loc_mask], spk_a[loc_mask], gen_a[loc_mask], n_cls=5
-                ),
-            },
+            "local_audio_148_zero_shot": loc_sub,
             "iitkgp_hindi_unseen_2m2f": iit_sub,
         }
 
-    out_csv = root / "data" / "processed" / "indian_eval_outputs.csv"
-    with out_csv.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(csv_export_rows[0].keys()))
-        w.writeheader()
-        w.writerows(csv_export_rows)
-
-    out_json = root / "eval" / "indian_eval_results.json"
+    if (root / "local_audio" / "meta.csv").exists():
+        out_csv = root / "data" / "processed" / "indian_eval_outputs.csv"
+        with out_csv.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(csv_export_rows[0].keys()))
+            w.writeheader()
+            w.writerows(csv_export_rows)
+        out_json = root / "eval" / "indian_eval_results.json"
+    else:
+        out_json = root / "eval" / "iitkgp_hindi_benchmark.json"
     out_json.write_text(json.dumps(cond_results, indent=2), encoding="utf-8")
     print(json.dumps(cond_results, indent=2))
     return cond_results

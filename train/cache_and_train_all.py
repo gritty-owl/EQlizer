@@ -19,6 +19,8 @@ from pathlib import Path
 import numpy as np
 import scipy.signal as sig
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import average_precision_score, roc_auc_score
 
@@ -45,11 +47,14 @@ from train.run_tier0_pipeline import _load_wav_8k
 from train.train_fusion import (
     DualBranchAcousticNet,
     MaskedSentenceAdversary,
+    ModelEMA,
     Tier0EGemapsMLP,
+    augment_egemaps_93,
     binary_distress_loss,
     calibrate_multitask_heads,
     ccc_loss,
     coarse_aware_ce_loss,
+    cosine_warmup_scheduler,
     export_dual_branch_onnx,
     export_tier0_onnx,
     ganin_lambda,
@@ -224,6 +229,249 @@ def _update_ema(ema_state: dict[str, torch.Tensor], model: torch.nn.Module, deca
                 ema_state[k].copy_(v.detach())
 
 
+class _WavLMTeacherNet(nn.Module):
+    """Offline-only GPU teacher: pooled WavLM L2..L6 [B, 5, 1536] + eGeMAPS 93-d -> A/V + 5 states + Binary Distress."""
+
+    def __init__(self, egemaps_dim: int = 93, bottleneck_dim: int = 160, n_classes: int = 5) -> None:
+        super().__init__()
+        self.layer_weights = nn.Parameter(torch.zeros(5))
+        self.wav_proj = nn.Sequential(
+            nn.LayerNorm(1536),
+            nn.Linear(1536, 320),
+            nn.GELU(),
+            nn.Dropout(0.25),
+        )
+        self.eg_norm = nn.LayerNorm(egemaps_dim)
+        self.fusion = nn.Sequential(
+            nn.Linear(320 + egemaps_dim, bottleneck_dim),
+            nn.LayerNorm(bottleneck_dim),
+            nn.GELU(),
+            nn.Dropout(0.20),
+        )
+        self.av_head = nn.Linear(bottleneck_dim, 2)
+        self.cls_head = nn.Linear(bottleneck_dim, n_classes)
+        self.distress_head = nn.Linear(bottleneck_dim, 1)
+
+    def forward_with_bottleneck(
+        self, egemaps_93: torch.Tensor, wav_l2_l6_ms: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        lw = torch.softmax(self.layer_weights, dim=0).view(1, -1, 1)
+        pooled = (lw * wav_l2_l6_ms).sum(dim=1)
+        wf = self.wav_proj(pooled)
+        z = self.fusion(torch.cat([wf, self.eg_norm(egemaps_93)], dim=-1))
+        return torch.tanh(self.av_head(z)), self.cls_head(z), self.distress_head(z), z
+
+
+def extract_or_load_wavlm_cache(
+    manifest_csv: Path,
+    wavlm_cache_path: Path,
+    device: torch.device,
+    batch_size: int = 64,
+) -> np.ndarray | None:
+    """Extract or load pooled WavLM L2..L6 [N_base, 5, 1536] FP16 embeddings on GPU."""
+    with manifest_csv.open("r", encoding="utf-8") as f:
+        base_rows = list(csv.DictReader(f))
+    n_base = len(base_rows)
+    if wavlm_cache_path.exists():
+        d = np.load(wavlm_cache_path)
+        if "wavlm_l2_l6_ms" in d and len(d["wavlm_l2_l6_ms"]) == n_base and int(d.get("schema_v", 0)) == 5:
+            print(f"Loaded cached v5 WavLM teacher features ({n_base} rows) from {wavlm_cache_path}", flush=True)
+            return d["wavlm_l2_l6_ms"]
+
+    try:
+        from train.wavlm_backbone import WavLMTruncatedL6
+
+        wavlm = WavLMTruncatedL6("microsoft/wavlm-base", num_layers=6).to(device).eval()
+    except Exception as exc:
+        print(f"Skipping WavLM teacher extraction ({exc}); continuing without KD.", flush=True)
+        return None
+
+    print(f"Extracting WavLM L2..L6 teacher embeddings for {n_base} base clips on {device}...", flush=True)
+    t0 = time.perf_counter()
+    feats = np.zeros((n_base, 5, 1536), dtype=np.float16)
+    for start in range(0, n_base, batch_size):
+        batch_rows = base_rows[start : start + batch_size]
+        wavs_16k = np.zeros((len(batch_rows), 40_000), dtype=np.float32)
+        for j, r in enumerate(batch_rows):
+            x8 = apply_telephony_bandpass_8k(sanitize_headroom_8k(_load_wav_8k(r["wav_path"], apply_peak_norm=False)))
+            _, w16 = select_active_2_5s_window(x8)
+            wavs_16k[j] = w16
+        w_t = torch.from_numpy(wavs_16k).to(device)
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=(device.type == "cuda")):
+            hs = wavlm(w_t)  # [B, 5, T, 768]
+            pooled = torch.cat([hs.mean(dim=2), hs.std(dim=2, unbiased=False)], dim=-1)  # [B, 5, 1536]
+        feats[start : start + batch_size] = pooled.to(torch.float16).cpu().numpy()
+        if (start + batch_size) % (batch_size * 25) < batch_size or (start + batch_size) >= n_base:
+            print(f"  WavLM extracted {min(start + batch_size, n_base)}/{n_base} ({time.perf_counter() - t0:.1f}s)", flush=True)
+
+    wavlm_cache_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(wavlm_cache_path, wavlm_l2_l6_ms=feats, schema_v=np.array(5, dtype=np.int32))
+    del wavlm
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    print(f"Saved v5 WavLM teacher cache to {wavlm_cache_path} in {time.perf_counter() - t0:.1f}s", flush=True)
+    return feats
+
+
+def train_wavlm_teacher(
+    wav_all: np.ndarray,
+    manifest_csv: Path,
+    X_93: np.ndarray,
+    manifest_indices: np.ndarray,
+    cls_w: torch.Tensor,
+    val_score_fn,
+    hi_uar_fn,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Train offline GPU WavLM L2..L6 + eGeMAPS teacher aligned to base manifest indices."""
+    with manifest_csv.open("r", encoding="utf-8") as f:
+        base_rows = list(csv.DictReader(f))
+    n_base = len(base_rows)
+    base_eg = np.zeros((n_base, 93), dtype=np.float32)
+    # Use view-0 normalized eGeMAPS for each base utterance
+    seen_b = np.zeros(n_base, dtype=bool)
+    for g_i, b_i in enumerate(manifest_indices):
+        if not seen_b[b_i]:
+            base_eg[b_i] = X_93[g_i]
+            seen_b[b_i] = True
+
+    b_splits = np.array([r["split"] for r in base_rows])
+    b_corpora = np.array([r["corpus"] for r in base_rows])
+    b_genders = np.array([str(r.get("gender", "unknown")).lower() for r in base_rows])
+    b_ages = np.array([str(r.get("age_band", "unknown")) for r in base_rows])
+    b_cls = np.array([int(r["state_idx"]) for r in base_rows], dtype=np.int64)
+    b_av = np.array([[float(r["arousal_proxy"]), float(r["valence_proxy"])] for r in base_rows], dtype=np.float32)
+    b_modes = np.array([SUPERVISION_MODE_TO_ID.get(r.get("supervision_mode", "fine_5class"), 0) for r in base_rows], dtype=np.int64)
+    b_bin = np.array([float(r.get("binary_distress_target", 1.0 if int(r["state_idx"]) == 4 else 0.0)) for r in base_rows], dtype=np.float32)
+    b_sents = np.array([max(int(r["sentence_id"]), 0) for r in base_rows], dtype=np.int64)
+    b_fixed = np.array([int(r["is_fixed_sentence"]) for r in base_rows])
+    b_m_crema = ((b_corpora == "CREMA-D") & (b_fixed == 1)).astype(np.float32)
+    b_m_hi = ((b_corpora == "IITKGP-SEHSC") & (b_fixed == 1)).astype(np.float32)
+
+    tr_b = b_splits == "train"
+    va_b = b_splits == "val"
+    te_en_b = (b_splits == "test") & (b_corpora != "IITKGP-SEHSC")
+    te_hi_b = (b_splits == "test") & (b_corpora == "IITKGP-SEHSC")
+
+    sw_b = np.ones(int(tr_b.sum()), dtype=np.float32)
+    sg_list = [f"{g}_{a}" for g, a in zip(b_genders[tr_b], b_ages[tr_b])]
+    uniq_sg, sg_cnts = np.unique(sg_list, return_counts=True)
+    sg_map = dict(zip(uniq_sg, sg_cnts))
+    mean_sg = float(np.mean(sg_cnts))
+    for i_s, sg in enumerate(sg_list):
+        sw_b[i_s] = float(np.clip(np.sqrt(mean_sg / max(sg_map[sg], 1)), 0.75, 1.75))
+    sw_b[b_corpora[tr_b] == "IITKGP-SEHSC"] *= 1.20
+
+    torch.manual_seed(77)
+    teacher = _WavLMTeacherNet(egemaps_dim=93, bottleneck_dim=160, n_classes=5).to(device)
+    t_adv_en = MaskedSentenceAdversary(bottleneck_dim=160, n_sentences=12).to(device)
+    t_adv_hi = MaskedSentenceAdversary(bottleneck_dim=160, n_sentences=15).to(device)
+    opt = torch.optim.AdamW(
+        list(teacher.parameters()) + list(t_adv_en.parameters()) + list(t_adv_hi.parameters()),
+        lr=1.2e-3,
+        weight_decay=2.0e-2,
+    )
+    epochs = 45
+    sched = cosine_warmup_scheduler(opt, epochs=epochs, warmup_epochs=4, min_lr_ratio=0.02)
+    ema = ModelEMA(teacher, decay=0.992)
+
+    X_tr = torch.from_numpy(base_eg[tr_b]).to(device)
+    W_tr = torch.from_numpy(wav_all[tr_b]).to(device)
+    y_av_tr = torch.from_numpy(b_av[tr_b]).to(device)
+    y_cls_tr = torch.from_numpy(b_cls[tr_b]).to(device)
+    y_m_tr = torch.from_numpy(b_modes[tr_b]).to(device)
+    y_bin_tr = torch.from_numpy(b_bin[tr_b]).to(device)
+    y_s_tr = torch.from_numpy(b_sents[tr_b]).to(device)
+    m_c_tr = torch.from_numpy(b_m_crema[tr_b]).to(device)
+    m_h_tr = torch.from_numpy(b_m_hi[tr_b]).to(device)
+    sw_t = torch.from_numpy(sw_b).to(device)
+
+    X_va = torch.from_numpy(base_eg[va_b]).to(device)
+    W_va = torch.from_numpy(wav_all[va_b]).to(device)
+    va_en_rel = b_corpora[va_b] != "IITKGP-SEHSC"
+    va_hi_rel = b_corpora[va_b] == "IITKGP-SEHSC"
+    va_bin_valid = (b_bin[va_b] == 0.0) | (b_bin[va_b] >= 0.65)
+    va_bin_gt = (b_bin[va_b][va_bin_valid] >= 0.5).astype(np.int64)
+
+    best_s, best_st = -999.0, None
+    print(f"Training offline WavLM-L2..L6 Teacher on {int(tr_b.sum())} clips ({device}, {epochs} epochs)...", flush=True)
+    for ep in range(epochs):
+        teacher.train(); t_adv_en.train(); t_adv_hi.train()
+        lam = 0.0 if ep < 4 else ganin_lambda((ep - 4) / max(epochs - 5, 1), max_lam=0.45)
+        perm = torch.randperm(len(X_tr), device=device)
+        for i in range(0, len(perm), 256):
+            idx = perm[i : i + 256]
+            if len(idx) < 4:
+                continue
+            eb = augment_egemaps_93(X_tr[idx], noise_std=0.035, drop_prob=0.04)
+            wb = W_tr[idx].float()
+            av_p, cls_log, bin_log, z = teacher.forward_with_bottleneck(eb, wb)
+            en_m = m_h_tr[idx] == 0.0
+            l_av = ccc_loss(av_p[en_m], y_av_tr[idx][en_m]) if int(en_m.sum().item()) >= 4 else ccc_loss(av_p, y_av_tr[idx])
+            l_cls = coarse_aware_ce_loss(
+                cls_log, y_cls_tr[idx], y_m_tr[idx], class_weights=cls_w, sample_weights=sw_t[idx], focal_gamma=1.0
+            )
+            l_bin = binary_distress_loss(bin_log, y_bin_tr[idx], sample_weights=sw_t[idx], pos_weight=2.0)
+            ce_en = F.cross_entropy(t_adv_en(z, lam), y_s_tr[idx].clamp(max=11), reduction="none")
+            l_adv_en = (ce_en * m_c_tr[idx]).sum() / m_c_tr[idx].sum().clamp(min=1.0)
+            ce_hi = F.cross_entropy(t_adv_hi(z, lam), y_s_tr[idx].clamp(max=14), reduction="none")
+            l_adv_hi = (ce_hi * m_h_tr[idx]).sum() / m_h_tr[idx].sum().clamp(min=1.0)
+            loss = 1.05 * l_av + 1.15 * l_cls + 1.20 * l_bin + 0.25 * (l_adv_en + l_adv_hi)
+            opt.zero_grad(); loss.backward()
+            torch.nn.utils.clip_grad_norm_(teacher.parameters(), 1.0)
+            opt.step()
+            ema.update(teacher)
+        sched.step()
+
+        cur_st = {k: v.detach().clone() for k, v in teacher.state_dict().items()}
+        teacher.load_state_dict(ema.shadow); teacher.eval()
+        with torch.no_grad():
+            av_v, log_v, bin_v, _ = teacher.forward_with_bottleneck(X_va, W_va.float())
+            av_v_np = av_v.cpu().numpy()
+            log_v_np = log_v.cpu().numpy()
+            bin_v_np = bin_v.cpu().numpy().reshape(-1)
+            pred_en = log_v_np[va_en_rel].argmax(-1)
+            vu_en, _ = unweighted_average_recall(b_cls[va_b][va_en_rel], pred_en, 5)
+            vc_en = 0.5 * (
+                concordance_correlation_coefficient(b_av[va_b][va_en_rel, 0], av_v_np[va_en_rel, 0])
+                + concordance_correlation_coefficient(b_av[va_b][va_en_rel, 1], av_v_np[va_en_rel, 1])
+            )
+            p_bin_v = 1.0 / (1.0 + np.exp(-np.clip(bin_v_np[va_bin_valid], -20.0, 20.0)))
+            pr_auc = float(average_precision_score(va_bin_gt, p_bin_v)) if len(np.unique(va_bin_gt)) > 1 else 0.0
+            hi_uar = hi_uar_fn(log_v_np[va_hi_rel], b_cls[va_b][va_hi_rel]) if np.any(va_hi_rel) else 0.0
+            sc = vu_en + 0.55 * vc_en + 0.7 * pr_auc + 0.30 * hi_uar
+            if sc > best_s:
+                best_s = sc
+                best_st = {k: v.detach().cpu().clone() for k, v in ema.shadow.items()}
+        teacher.load_state_dict(cur_st)
+
+    teacher.load_state_dict(best_st); teacher.eval()
+    all_av = torch.zeros((n_base, 2), dtype=torch.float32)
+    all_cls = torch.zeros((n_base, 5), dtype=torch.float32)
+    all_bin = torch.zeros((n_base,), dtype=torch.float32)
+    with torch.no_grad():
+        for i in range(0, n_base, 256):
+            eb = torch.from_numpy(base_eg[i : i + 256]).to(device)
+            wb = torch.from_numpy(wav_all[i : i + 256]).to(device).float()
+            av_o, log_o, bin_o, _ = teacher.forward_with_bottleneck(eb, wb)
+            all_av[i : i + 256] = av_o.cpu()
+            all_cls[i : i + 256] = log_o.cpu()
+            all_bin[i : i + 256] = bin_o.reshape(-1).cpu()
+
+    te_cls_np = all_cls[te_en_b].numpy()
+    te_av_np = all_av[te_en_b].numpy()
+    te_uar, te_per = unweighted_average_recall(b_cls[te_en_b], te_cls_np.argmax(-1), 5)
+    te_ca = concordance_correlation_coefficient(b_av[te_en_b, 0], te_av_np[:, 0])
+    te_cv = concordance_correlation_coefficient(b_av[te_en_b, 1], te_av_np[:, 1])
+    te_hi_u4 = hi_uar_fn(all_cls[te_hi_b].numpy(), b_cls[te_hi_b]) if np.any(te_hi_b) else 0.0
+    print(
+        f"WavLM Teacher test: en_uar={te_uar:.4f}, a_ccc={te_ca:.4f}, v_ccc={te_cv:.4f}, hi_uar4={te_hi_u4:.4f}, "
+        f"per_cls={ {k: round(v, 3) for k, v in te_per.items()} }",
+        flush=True,
+    )
+    return all_cls.to(device), all_av.to(device), all_bin.to(device)
+
+
 def _apply_mixup_batch(
     x_b: torch.Tensor,
     mel_b: torch.Tensor | None,
@@ -260,7 +508,7 @@ def main() -> None:
     models_dir.mkdir(parents=True, exist_ok=True)
     eval_dir.mkdir(parents=True, exist_ok=True)
 
-    rows, X_raw, M_all_f16, _ = extract_or_load_cache(manifest, cache_file, n_workers=6)
+    rows, X_raw, M_all_f16, manifest_indices = extract_or_load_cache(manifest, cache_file, n_workers=6)
 
     splits = np.array([r["split"] for r in rows])
     corpora = np.array([r["corpus"] for r in rows])
@@ -312,7 +560,7 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     counts = np.bincount(y_cls[en_tr], minlength=5).astype(np.float32)
-    w_np = np.clip((counts.sum() / np.maximum(counts, 1.0)) ** 0.55, 0.55, 2.0)
+    w_np = np.clip((counts.sum() / np.maximum(counts, 1.0)) ** 0.62, 0.50, 2.75)
     w_np = w_np / float(np.mean(w_np))
     cls_w = torch.tensor(w_np, dtype=torch.float32, device=device)
 
@@ -338,6 +586,7 @@ def main() -> None:
     m_crema_tr_t = torch.from_numpy(m_crema[tr]).to(device)
     m_iitkgp_tr_t = torch.from_numpy(m_iitkgp[tr]).to(device)
     sw_tr_t = torch.from_numpy(sw_tr_np).to(device)
+    m_idx_tr_t = torch.from_numpy(manifest_indices[tr]).long().to(device)
     X_va_t = torch.from_numpy(X_93[va]).to(device)
 
     va_en_rel = corpora[va] != "IITKGP-SEHSC"
@@ -378,10 +627,29 @@ def main() -> None:
         worst_grp = min(grp_recs) if grp_recs else 0.0
 
         hi_uar = _hi_4class_uar(cls_log_np[va_hi_rel], y_cls[va][va_hi_rel]) if np.any(va_hi_rel) else 0.0
-        return vu_en + 0.5 * vc_en + 0.7 * pr_auc + 0.35 * worst_grp + 0.25 * hi_uar
+        return vu_en + 0.55 * vc_en + 0.7 * pr_auc + 0.35 * worst_grp + 0.30 * hi_uar
 
-    # --- Train Tier-0 v2 ---
-    print(f"Training Tier-0 v2 on {int(tr.sum())} rows ({device})...")
+    wav_teacher_feats = extract_or_load_wavlm_cache(
+        manifest, root / "data" / "processed" / "wavlm_teacher_cache_v5.npz", device=device
+    )
+    teacher_out = (
+        train_wavlm_teacher(
+            wav_teacher_feats,
+            manifest,
+            X_93,
+            manifest_indices,
+            cls_w,
+            _val_composite_score,
+            _hi_4class_uar,
+            device,
+        )
+        if wav_teacher_feats is not None
+        else None
+    )
+
+    # --- Train Tier-0 v3 (WavLM KD + Focal Coarse Loss + Delayed Per-Corpus GRL) ---
+    t0_epochs = 60
+    print(f"Training Tier-0 v3 on {int(tr.sum())} rows ({device}, {t0_epochs} epochs)...", flush=True)
     torch.manual_seed(42)
     t0_model = Tier0EGemapsMLP(in_dim=93, bottleneck_dim=128, n_classes=5).to(device)
     t0_adv_en = MaskedSentenceAdversary(bottleneck_dim=128, n_sentences=12).to(device)
@@ -391,44 +659,61 @@ def main() -> None:
         lr=1.2e-3,
         weight_decay=1.5e-2,
     )
-    sched_t0 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_t0, T_max=50)
-    t0_ema = {k: v.detach().clone() for k, v in t0_model.state_dict().items()}
+    sched_t0 = cosine_warmup_scheduler(opt_t0, epochs=t0_epochs, warmup_epochs=5, min_lr_ratio=0.02)
+    t0_ema = ModelEMA(t0_model, decay=0.995)
 
     best_s, best_st = -999.0, None
-    for ep in range(50):
+    t0_bs = 256 if device.type == "cuda" else 128
+    for ep in range(t0_epochs):
         t0_model.train(); t0_adv_en.train(); t0_adv_hi.train()
-        lam = ganin_lambda(ep / 49.0, max_lam=0.35)
+        lam = 0.0 if ep < 5 else ganin_lambda((ep - 5) / max(t0_epochs - 6, 1), max_lam=0.45)
         perm = torch.randperm(len(X_tr_t), device=device)
-        for i in range(0, len(X_tr_t), 128):
-            idx = perm[i : i + 128]
+        for i in range(0, len(X_tr_t), t0_bs):
+            idx = perm[i : i + t0_bs]
             if len(idx) < 4:
                 continue
-            x_b = X_tr_t[idx] + 0.03 * torch.randn_like(X_tr_t[idx])
+            x_b = augment_egemaps_93(X_tr_t[idx], noise_std=0.035, drop_prob=0.04)
             av_p, cls_log, bin_log, z = t0_model.forward_with_bottleneck(x_b)
             en_m = m_iitkgp_tr_t[idx] == 0.0
             l_av = ccc_loss(av_p[en_m], y_av_tr_t[idx][en_m]) if int(en_m.sum().item()) >= 4 else ccc_loss(av_p, y_av_tr_t[idx])
-            l_cls = coarse_aware_ce_loss(cls_log, y_cls_tr_t[idx], y_mode_tr_t[idx], class_weights=cls_w, sample_weights=sw_tr_t[idx])
+            l_cls = coarse_aware_ce_loss(
+                cls_log, y_cls_tr_t[idx], y_mode_tr_t[idx], class_weights=cls_w, sample_weights=sw_tr_t[idx], focal_gamma=1.0
+            )
             l_bin = binary_distress_loss(bin_log, y_bin_tr_t[idx], sample_weights=sw_tr_t[idx], pos_weight=2.0)
-            ce_en = torch.nn.functional.cross_entropy(t0_adv_en(z, lam), y_sent_tr_t[idx].clamp(max=11), reduction="none")
+            ce_en = F.cross_entropy(t0_adv_en(z, lam), y_sent_tr_t[idx].clamp(max=11), reduction="none")
             l_adv_en = (ce_en * m_crema_tr_t[idx]).sum() / m_crema_tr_t[idx].sum().clamp(min=1.0)
-            ce_hi = torch.nn.functional.cross_entropy(t0_adv_hi(z, lam), y_sent_tr_t[idx].clamp(max=14), reduction="none")
+            ce_hi = F.cross_entropy(t0_adv_hi(z, lam), y_sent_tr_t[idx].clamp(max=14), reduction="none")
             l_adv_hi = (ce_hi * m_iitkgp_tr_t[idx]).sum() / m_iitkgp_tr_t[idx].sum().clamp(min=1.0)
-            loss = l_av + 1.0 * l_cls + 1.2 * l_bin + 0.20 * (l_adv_en + l_adv_hi)
+            loss = 1.0 * l_av + 1.15 * l_cls + 1.2 * l_bin + 0.25 * (l_adv_en + l_adv_hi)
+            if teacher_out is not None:
+                t_cls_all, t_av_all, t_bin_all = teacher_out
+                b_idx = m_idx_tr_t[idx]
+                kd_t = 2.0
+                l_kd_cls = F.kl_div(
+                    F.log_softmax(cls_log / kd_t, dim=-1),
+                    F.softmax(t_cls_all[b_idx] / kd_t, dim=-1),
+                    reduction="batchmean",
+                ) * (kd_t * kd_t)
+                l_kd_av = F.smooth_l1_loss(av_p, t_av_all[b_idx])
+                l_kd_bin = F.binary_cross_entropy_with_logits(
+                    bin_log.reshape(-1), torch.sigmoid(t_bin_all[b_idx]).reshape(-1)
+                )
+                loss = loss + 0.55 * l_kd_cls + 0.35 * l_kd_av + 0.20 * l_kd_bin
             opt_t0.zero_grad(); loss.backward()
             torch.nn.utils.clip_grad_norm_(t0_model.parameters(), 1.0)
             opt_t0.step()
-            _update_ema(t0_ema, t0_model)
+            t0_ema.update(t0_model)
         sched_t0.step()
 
         cur_st = copy.deepcopy(t0_model.state_dict())
-        t0_model.load_state_dict(t0_ema)
+        t0_model.load_state_dict(t0_ema.shadow)
         t0_model.eval()
         with torch.no_grad():
             av_v, log_v, bin_v, _ = t0_model.forward_with_bottleneck(X_va_t)
             sc = _val_composite_score(av_v.cpu().numpy(), log_v.cpu().numpy(), bin_v.cpu().numpy().reshape(-1))
             if sc > best_s:
                 best_s = sc
-                best_st = {k: v.detach().cpu().clone() for k, v in t0_ema.items()}
+                best_st = {k: v.detach().cpu().clone() for k, v in t0_ema.shadow.items()}
         t0_model.load_state_dict(cur_st)
 
     t0_model.load_state_dict(best_st)
@@ -468,7 +753,8 @@ def main() -> None:
     t0_hi_prauc = float(average_precision_score(hi_gt_b, hi_p_b))
 
     t0_res = {
-        "n_train": int(tr.sum()), "n_val": int(va.sum()), "n_test_en": int(en_te.sum()), "n_test_hi": int(hi_te.sum()),
+        "n_train": int(tr.sum()), "n_val": int(va.sum()), "n_test": int(en_te.sum() + hi_te.sum()),
+        "n_test_en": int(en_te.sum()), "n_test_hi": int(hi_te.sum()),
         "temperature": t0_cal["temperature"], "calibration": t0_cal, "onnx_path": t0_onnx.relative_to(root).as_posix(),
         "baseline_egemaps_ridge": {"arousal_ccc": round(b_ccc_a, 4), "valence_ccc": round(b_ccc_v, 4), "uar_5class": round(b_uar, 4)},
         "tier0_egemaps_mlp_grl": {
@@ -485,10 +771,11 @@ def main() -> None:
         },
     }
     (eval_dir / "tier0_results.json").write_text(json.dumps(t0_res, indent=2), encoding="utf-8")
-    print("TIER-0 v2:", json.dumps(t0_res, indent=2))
+    print("TIER-0 v3:", json.dumps(t0_res, indent=2), flush=True)
 
-    # --- Train Dual-Branch v2 ---
-    print(f"Training Dual-Branch v2 on {int(tr.sum())} rows ({device})...")
+    # --- Train Dual-Branch v3 (v3.2 3-ch SE-ResNet+BiGRU + Platt Head + GPU WavLM Teacher KD) ---
+    db_epochs = 40 if device.type == "cuda" else 35
+    print(f"Training Dual-Branch v3 on {int(tr.sum())} rows ({device}, {db_epochs} epochs)...", flush=True)
     torch.manual_seed(42)
     db_model = DualBranchAcousticNet(egemaps_dim=93, in_mel_channels=3, bottleneck_dim=160, n_classes=5).to(device)
     db_adv_en = MaskedSentenceAdversary(bottleneck_dim=160, n_sentences=12).to(device)
@@ -498,64 +785,98 @@ def main() -> None:
         lr=1.2e-3,
         weight_decay=2.0e-2,
     )
-    sched_db = torch.optim.lr_scheduler.CosineAnnealingLR(opt_db, T_max=35)
-    scaler_db = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
-    db_ema = {k: v.detach().clone() for k, v in db_model.state_dict().items()}
+    sched_db = cosine_warmup_scheduler(opt_db, epochs=db_epochs, warmup_epochs=4, min_lr_ratio=0.02)
+    db_ema = ModelEMA(db_model, decay=0.995)
 
     M_tr_np = M_all_f16[tr]
     M_va_np = M_all_f16[va]
     M_te_en_np = M_all_f16[en_te]
     M_te_hi_np = M_all_f16[hi_te]
+    M_tr_gpu: torch.Tensor | None = None
+    if device.type == "cuda":
+        free_bytes, _ = torch.cuda.mem_get_info()
+        need_bytes = M_tr_np.nbytes + 1_200_000_000
+        if free_bytes > need_bytes:
+            M_tr_gpu = torch.from_numpy(M_tr_np).to(device)
+            print(f"  Preloaded Dual-Branch mel cache in VRAM ({M_tr_np.nbytes / 1e9:.2f} GB)", flush=True)
     mix_rng = np.random.default_rng(2026)
+    use_bf16 = bool(device.type == "cuda" and torch.cuda.is_bf16_supported())
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    scaler_db = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and not use_bf16))
 
     best_ds, best_dst = -999.0, None
     t_db0 = time.perf_counter()
-    for ep in range(35):
+    for ep in range(db_epochs):
         db_model.train(); db_adv_en.train(); db_adv_hi.train()
-        lam = ganin_lambda(ep / 34.0, max_lam=0.35)
+        lam = 0.0 if ep < 4 else ganin_lambda((ep - 4) / max(db_epochs - 5, 1), max_lam=0.45)
         perm = np.random.default_rng(42 + ep).permutation(len(M_tr_np))
         for i in range(0, len(M_tr_np), 64):
             idx_np = perm[i : i + 64]
             if len(idx_np) < 4:
                 continue
             idx_t = torch.from_numpy(idx_np).to(device)
-            mel_b = spec_augment_logmel(torch.from_numpy(M_tr_np[idx_np].astype(np.float32)).to(device))
-            x_b = X_tr_t[idx_t] + 0.03 * torch.randn_like(X_tr_t[idx_t])
+            mel_raw = M_tr_gpu[idx_t].float() if M_tr_gpu is not None else torch.from_numpy(M_tr_np[idx_np].astype(np.float32)).to(device)
+            mel_b = spec_augment_logmel(mel_raw)
+            x_b = augment_egemaps_93(X_tr_t[idx_t], noise_std=0.03, drop_prob=0.04)
 
             x_m, mel_m, av_m, bin_m, mixed = _apply_mixup_batch(
-                x_b, mel_b, y_av_tr_t[idx_t], y_bin_tr_t[idx_t], y_mode_tr_t[idx_t], mix_rng
+                x_b, mel_b, y_av_tr_t[idx_t], y_bin_tr_t[idx_t], y_mode_tr_t[idx_t], mix_rng, prob=0.25
             )
-            with torch.amp.autocast(device_type="cuda", enabled=(device.type == "cuda")):
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
                 av_p, cls_log, bin_log, z = db_model.forward_with_bottleneck(x_m, mel_m)
                 en_m = m_iitkgp_tr_t[idx_t] == 0.0
-                l_av = ccc_loss(av_p[en_m], av_m[en_m]) if (not mixed and int(en_m.sum().item()) >= 4) else ccc_loss(av_p, av_m)
-                l_bin = binary_distress_loss(bin_log, bin_m, sample_weights=sw_tr_t[idx_t], pos_weight=2.0)
+                l_av = ccc_loss(av_p.float()[en_m], av_m[en_m]) if (not mixed and int(en_m.sum().item()) >= 4) else ccc_loss(av_p.float(), av_m)
+                l_bin = binary_distress_loss(bin_log.float(), bin_m, sample_weights=sw_tr_t[idx_t], pos_weight=2.0)
 
                 if mixed:
                     _, cls_log_u, _, z_u = db_model.forward_with_bottleneck(x_b, mel_b)
-                    l_cls = coarse_aware_ce_loss(cls_log_u, y_cls_tr_t[idx_t], y_mode_tr_t[idx_t], class_weights=cls_w, sample_weights=sw_tr_t[idx_t])
-                    z_grl = z_u
+                    cls_eff = cls_log_u.float()
+                    z_grl = z_u.float()
                 else:
-                    l_cls = coarse_aware_ce_loss(cls_log, y_cls_tr_t[idx_t], y_mode_tr_t[idx_t], class_weights=cls_w, sample_weights=sw_tr_t[idx_t])
-                    z_grl = z
+                    cls_eff = cls_log.float()
+                    z_grl = z.float()
 
-                ce_en = torch.nn.functional.cross_entropy(db_adv_en(z_grl, lam), y_sent_tr_t[idx_t].clamp(max=11), reduction="none")
+                l_cls = coarse_aware_ce_loss(
+                    cls_eff, y_cls_tr_t[idx_t], y_mode_tr_t[idx_t], class_weights=cls_w, sample_weights=sw_tr_t[idx_t], focal_gamma=1.0
+                )
+                ce_en = F.cross_entropy(db_adv_en(z_grl, lam), y_sent_tr_t[idx_t].clamp(max=11), reduction="none")
                 l_adv_en = (ce_en * m_crema_tr_t[idx_t]).sum() / m_crema_tr_t[idx_t].sum().clamp(min=1.0)
-                ce_hi = torch.nn.functional.cross_entropy(db_adv_hi(z_grl, lam), y_sent_tr_t[idx_t].clamp(max=14), reduction="none")
+                ce_hi = F.cross_entropy(db_adv_hi(z_grl, lam), y_sent_tr_t[idx_t].clamp(max=14), reduction="none")
                 l_adv_hi = (ce_hi * m_iitkgp_tr_t[idx_t]).sum() / m_iitkgp_tr_t[idx_t].sum().clamp(min=1.0)
-                loss = l_av + 1.0 * l_cls + 1.2 * l_bin + 0.20 * (l_adv_en + l_adv_hi)
+                loss = 1.05 * l_av + 1.15 * l_cls + 1.2 * l_bin + 0.25 * (l_adv_en + l_adv_hi)
+                if teacher_out is not None:
+                    t_cls_all, t_av_all, t_bin_all = teacher_out
+                    b_idx = m_idx_tr_t[idx_t]
+                    kd_t = 2.0
+                    l_kd_cls = F.kl_div(
+                        F.log_softmax(cls_eff / kd_t, dim=-1),
+                        F.softmax(t_cls_all[b_idx] / kd_t, dim=-1),
+                        reduction="batchmean",
+                    ) * (kd_t * kd_t)
+                    loss = loss + 0.55 * l_kd_cls
+                    if not mixed:
+                        l_kd_av = F.smooth_l1_loss(av_p.float(), t_av_all[b_idx])
+                        l_kd_bin = F.binary_cross_entropy_with_logits(
+                            bin_log.float().reshape(-1), torch.sigmoid(t_bin_all[b_idx]).reshape(-1)
+                        )
+                        loss = loss + 0.35 * l_kd_av + 0.20 * l_kd_bin
 
             opt_db.zero_grad()
-            scaler_db.scale(loss).backward()
-            scaler_db.unscale_(opt_db)
-            torch.nn.utils.clip_grad_norm_(db_model.parameters(), 1.0)
-            scaler_db.step(opt_db)
-            scaler_db.update()
-            _update_ema(db_ema, db_model)
+            if scaler_db.is_enabled():
+                scaler_db.scale(loss).backward()
+                scaler_db.unscale_(opt_db)
+                torch.nn.utils.clip_grad_norm_(db_model.parameters(), 1.0)
+                scaler_db.step(opt_db)
+                scaler_db.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(db_model.parameters(), 1.0)
+                opt_db.step()
+            db_ema.update(db_model)
         sched_db.step()
 
         cur_st = copy.deepcopy(db_model.state_dict())
-        db_model.load_state_dict(db_ema)
+        db_model.load_state_dict(db_ema.shadow)
         db_model.eval()
         va_av_l, va_log_l, va_bin_l = [], [], []
         with torch.no_grad():
@@ -570,9 +891,9 @@ def main() -> None:
         )
         if sc_db > best_ds:
             best_ds = sc_db
-            best_dst = {k: v.detach().cpu().clone() for k, v in db_ema.items()}
+            best_dst = {k: v.detach().cpu().clone() for k, v in db_ema.shadow.items()}
         if (ep + 1) % 5 == 0 or ep == 0:
-            print(f"  [Dual-Branch v2] epoch {ep + 1}/35 val_score={sc_db:.4f} best={best_ds:.4f} ({time.perf_counter() - t_db0:.1f}s)")
+            print(f"  [Dual-Branch v3] epoch {ep + 1}/{db_epochs} val_score={sc_db:.4f} best={best_ds:.4f} ({time.perf_counter() - t_db0:.1f}s)", flush=True)
         db_model.load_state_dict(cur_st)
 
     db_model.load_state_dict(best_dst)
@@ -637,7 +958,8 @@ def main() -> None:
     db_json_path = eval_dir / "dual_branch_results.json"
     old_lat = json.loads(db_json_path.read_text(encoding="utf-8")).get("latency_cpu_ms", {}) if db_json_path.exists() else {}
     db_res = {
-        "n_train": int(tr.sum()), "n_val": int(va.sum()), "n_test_en": int(en_te.sum()), "n_test_hi": int(hi_te.sum()),
+        "n_train": int(tr.sum()), "n_val": int(va.sum()), "n_test": int(en_te.sum() + hi_te.sum()),
+        "n_test_en": int(en_te.sum()), "n_test_hi": int(hi_te.sum()),
         "temperature": db_cal["temperature"], "calibration": db_cal, "onnx_path": db_onnx.relative_to(root).as_posix(),
         "dual_branch_metrics": {
             "arousal_ccc": round(db_ca, 4), "valence_ccc": round(db_cv, 4), "uar_5class": round(db_uar, 4),
@@ -655,7 +977,7 @@ def main() -> None:
         "latency_cpu_ms": old_lat,
     }
     (eval_dir / "dual_branch_results.json").write_text(json.dumps(db_res, indent=2), encoding="utf-8")
-    print("DUAL-BRANCH v2:", json.dumps(db_res, indent=2))
+    print("DUAL-BRANCH v3:", json.dumps(db_res, indent=2), flush=True)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,12 @@
 {
-  "n_train": 20538,
+  "n_train": 20541,
   "n_val": 1580,
+  "n_test": 1937,
   "n_test_en": 1217,
   "n_test_hi": 720,
-  "temperature": 1.306,
+  "temperature": 1.0,
   "calibration": {
-    "temperature": 1.306,
+    "temperature": 1.0,
     "prior_bias_shift": [
       0.0,
       0.0,
@@ -13,40 +14,40 @@
       0.0,
       0.0
     ],
-    "pre_ece_5class": 0.0899,
-    "post_ece_5class": 0.0335,
-    "pre_distress_brier": 0.049,
-    "post_distress_brier": 0.0465,
-    "distress_temp": 1.8272,
-    "distress_bias": -0.5934,
-    "pre_bin_distress_brier": 0.0718,
-    "post_bin_distress_brier": 0.0661,
-    "val_bin_distress_pr_auc": 0.4312
+    "pre_ece_5class": 0.0635,
+    "post_ece_5class": 0.0635,
+    "pre_distress_brier": 0.0473,
+    "post_distress_brier": 0.0473,
+    "distress_temp": 1.9611,
+    "distress_bias": -0.4223,
+    "pre_bin_distress_brier": 0.0733,
+    "post_bin_distress_brier": 0.0673,
+    "val_bin_distress_pr_auc": 0.4113
   },
   "onnx_path": "models/dual_branch_fp32.onnx",
   "dual_branch_metrics": {
-    "arousal_ccc": 0.6067,
-    "valence_ccc": 0.4895,
-    "uar_5class": 0.4327,
+    "arousal_ccc": 0.6241,
+    "valence_ccc": 0.5239,
+    "uar_5class": 0.48,
     "uar_speaker_ci95": [
-      0.373,
-      0.4842
+      0.4214,
+      0.5353
     ],
-    "binary_distress_pr_auc": 0.3278,
-    "binary_distress_auroc": 0.7416,
+    "binary_distress_pr_auc": 0.4351,
+    "binary_distress_auroc": 0.8012,
     "per_class_recall": {
-      "0": 0.8278,
-      "1": 0.2537,
-      "2": 0.7149,
-      "3": 0.0968,
-      "4": 0.2703
+      "0": 0.8319,
+      "1": 0.3358,
+      "2": 0.7738,
+      "3": 0.1613,
+      "4": 0.2973
     },
-    "distressed_recall_cls4": 0.2703
+    "distressed_recall_cls4": 0.2973
   },
   "iitkgp_hi_test": {
-    "uar_4class_leakfree": 0.424,
-    "binary_distress_auroc": 0.7802,
-    "binary_distress_pr_auc": 0.3724
+    "uar_4class_leakfree": 0.4427,
+    "binary_distress_auroc": 0.7746,
+    "binary_distress_pr_auc": 0.3685
   },
   "latency_cpu_ms": {
     "full_end_to_end_p50": 61.66,

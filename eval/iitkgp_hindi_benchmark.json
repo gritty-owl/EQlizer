@@ -1,0 +1,74 @@
+{
+  "g711_alaw_8k": {
+    "n_clips": 720,
+    "n_speakers": 4,
+    "promoted_model": "dual_branch_fp32.onnx",
+    "time_reversed_arousal_r": 0.8738,
+    "abstention_rate": 0.0,
+    "local_audio_148_zero_shot": null,
+    "iitkgp_hindi_unseen_2m2f": {
+      "n_clips": 720,
+      "n_speakers": 4,
+      "dual_branch_uar_4class_leakfree": 0.4427,
+      "uar_speaker_ci95": [
+        0.3792,
+        0.5062
+      ],
+      "per_class_recall_4class": {
+        "calm_cooperative": 0.3667,
+        "angry": 0.7875,
+        "fear_stressed": 0.0,
+        "sad_distressed": 0.6167
+      },
+      "binary_distress_auroc": 0.7783,
+      "binary_distress_pr_auc": 0.3823,
+      "gender_fairness": {
+        "M_uar": 0.4333,
+        "F_uar": 0.4521,
+        "delta": 0.0187,
+        "M_distress_recall_at_0_50": 0.0167,
+        "F_distress_recall_at_0_50": 0.0833,
+        "distress_recall_delta": 0.0667,
+        "n_male_speakers": 2,
+        "n_female_speakers": 2,
+        "low_speaker_sample_warning": true
+      }
+    }
+  },
+  "amrnb_4.75k_babble10db": {
+    "n_clips": 720,
+    "n_speakers": 4,
+    "promoted_model": "dual_branch_fp32.onnx",
+    "time_reversed_arousal_r": 0.833,
+    "abstention_rate": 0.0,
+    "local_audio_148_zero_shot": null,
+    "iitkgp_hindi_unseen_2m2f": {
+      "n_clips": 720,
+      "n_speakers": 4,
+      "dual_branch_uar_4class_leakfree": 0.45,
+      "uar_speaker_ci95": [
+        0.4124,
+        0.4858
+      ],
+      "per_class_recall_4class": {
+        "calm_cooperative": 0.275,
+        "angry": 0.775,
+        "fear_stressed": 0.0,
+        "sad_distressed": 0.75
+      },
+      "binary_distress_auroc": 0.7954,
+      "binary_distress_pr_auc": 0.381,
+      "gender_fairness": {
+        "M_uar": 0.4208,
+        "F_uar": 0.4792,
+        "delta": 0.0583,
+        "M_distress_recall_at_0_50": 0.0,
+        "F_distress_recall_at_0_50": 0.05,
+        "distress_recall_delta": 0.05,
+        "n_male_speakers": 2,
+        "n_female_speakers": 2,
+        "low_speaker_sample_warning": true
+      }
+    }
+  }
+}
