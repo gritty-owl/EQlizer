@@ -1,11 +1,11 @@
 {
   "n_continuous_1hz_chunks": 295,
-  "p50_ms": 61.66,
-  "p95_ms": 91.43,
-  "max_ms": 107.21,
-  "total_wall_sec": 18.96,
-  "total_cpu_sec": 37.28,
-  "core_sec_per_call_sec": 0.1264,
-  "est_concurrent_calls_64core_at_70pct_util": 354,
+  "p50_ms": 80.2,
+  "p95_ms": 95.05,
+  "max_ms": 138.24,
+  "total_wall_sec": 24.11,
+  "total_cpu_sec": 43.0,
+  "core_sec_per_call_sec": 0.1458,
+  "est_concurrent_calls_64core_at_70pct_util": 307,
   "sla_500ms_pass": true
 }
