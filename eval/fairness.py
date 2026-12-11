@@ -1,9 +1,10 @@
 """Speaker-Level Bootstrap Demographic Fairness Evaluator (constraints.md §3.2 & §5 #6).
 
-Evaluates promoted Dual-Branch v2 (with Tier-0 fallback) across:
-- gender, age_band (explicitly disclosing 31-50), corpus, public_en_gender, iitkgp_hindi_gender
-- 5-class UAR (public EN) / leak-free 4-class UAR (IITKGP-SEHSC)
-- Arousal CCC, Valence CCC, and calibrated Binary Distress PR-AUC & Recall.
+Evaluates promoted Dual-Branch v3 + GBDT Ensemble (with Tier-0 fallback) across:
+- public_en_gender (unpooled EN 5-class), iitkgp_hindi_gender (unpooled HI 4-class),
+  age_band (EN 5-class, excluding single-speaker <2-spk subgroups from delta_max), and corpus
+- Evaluates binary distress recall at the DEPLOYED operating point tau from
+  `eval/operating_point_sweep.json` alongside threshold-free PR-AUC and AUROC.
 """
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from sklearn.metrics import average_precision_score
+from sklearn.metrics import average_precision_score, roc_auc_score
 
 from eval.metrics import (
     concordance_correlation_coefficient,
@@ -21,12 +22,27 @@ from eval.metrics import (
 )
 from runtime.audio_dsp import SR_8K, select_active_2_5s_window
 from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
-from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
+from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser, transform_speaker_corpus
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from train.run_tier0_pipeline import _degrade_8k, _load_wav_8k
 
 
+def _load_deployed_tau(root: Path, default_tau: float = 0.35) -> float:
+    sweep_p = root / "eval" / "operating_point_sweep.json"
+    if sweep_p.exists():
+        d = json.loads(sweep_p.read_text(encoding="utf-8"))
+        if "deployed_tau_distress" in d:
+            return float(d["deployed_tau_distress"])
+        sel = d.get("selected_val_operating_point", {})
+        if "tau" in sel:
+            return float(sel["tau"])
+    return default_tau
+
+
 def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> dict:
+    root = manifest_csv.resolve().parents[2]
+    deployed_tau = _load_deployed_tau(root)
+
     with manifest_csv.open("r", encoding="utf-8") as f:
         base_rows = list(csv.DictReader(f))
 
@@ -65,24 +81,26 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
     dummy_w8 = np.zeros(20_000, dtype=np.float32)
     dummy_w16 = np.zeros(40_000, dtype=np.float32)
 
+    # Precompute speaker-trajectory normaliser features on test split for realistic streaming alignment
+    if cache_aligned:
+        te_raw_X = np.stack([cached_X[c_i] for c_i, _ in te_pairs], axis=0)
+        te_spks = np.array([r["speaker_id"] for _, r in te_pairs])
+        te_X_traj = transform_speaker_corpus(te_raw_X, te_spks, priors, simulate_call_resets=False, seed=42)
+    else:
+        te_X_traj = None
+
     y_cls, y_a, y_v, y_bin, p_cls, p_probs, p_a, p_v, p_dis = [], [], [], [], [], [], [], [], []
     spks, genders, ages, corpora = [], [], [], []
 
-    for c_i, r in te_pairs:
-        if cache_aligned:
-            f88 = cached_X[c_i]
-            n93 = PriorClampedNormaliser(priors).transform(f88, is_voiced=True)
+    for pos, (c_i, r) in enumerate(te_pairs):
+        if cache_aligned and te_X_traj is not None:
+            n93 = te_X_traj[pos]
             if use_db:
-                eg = n93.reshape(1, 93)
-                mel = cached_M[c_i : c_i + 1]
-                outs = pred.sess.run(None, {"egemaps_93": eg, "logmel_8k": mel})
-                a, v = float(outs[0][0, 0]), float(outs[0][0, 1])
-                probs = tuple(float(x) for x in outs[1][0])
-                d_prob = float(outs[2][0, 0]) if len(outs) >= 3 else float(probs[4])
+                out = pred.predict_from_features(n93, cached_M[c_i])
             else:
                 out = pred.predict(dummy_w8, dummy_w16, n93)
-                a, v, probs = out[0], out[1], out[2]
-                d_prob = float(out[3]) if len(out) >= 4 else float(probs[4])
+            a, v, probs = out[0], out[1], out[2]
+            d_prob = float(out[3]) if len(out) >= 4 else float(probs[4])
         else:
             w8, w16 = select_active_2_5s_window(_degrade_8k(_load_wav_8k(r["wav_path"]), "test", rng))
             f88 = np.nan_to_num(ext.extract(w8), nan=0.0)
@@ -91,10 +109,17 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
             a, v, probs = out[0], out[1], out[2]
             d_prob = float(out[3]) if len(out) >= 4 else float(probs[4])
 
+        # Clean binary distress target (-1.0 masks ambiguous IITKGP fearful)
+        if r["corpus"] == "IITKGP-SEHSC":
+            emo = str(r.get("raw_emotion", "")).lower()
+            b_tgt = 1.0 if emo == "sad" else (-1.0 if emo == "fearful" else 0.0)
+        else:
+            b_tgt = 1.0 if int(r["state_idx"]) == 4 else 0.0
+
         y_cls.append(int(r["state_idx"]))
         y_a.append(float(r["arousal_proxy"]))
         y_v.append(float(r["valence_proxy"]))
-        y_bin.append(float(r.get("binary_distress_target", 1.0 if int(r["state_idx"]) == 4 else 0.0)))
+        y_bin.append(b_tgt)
         p_cls.append(int(np.argmax(probs)))
         p_probs.append(probs)
         p_a.append(a)
@@ -113,16 +138,6 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
     y_bin_a, p_dis_a = np.array(y_bin), np.array(p_dis)
     spks_a = np.array(spks)
     corpora_a = np.array(corpora)
-
-    def _compute_uar(mask: np.ndarray, yt: np.ndarray, yp: np.ndarray) -> float:
-        # Use leak-free 4-class UAR when evaluating pure IITKGP-SEHSC slice
-        if np.all(corpora_a[mask] == "IITKGP-SEHSC"):
-            pr = p_probs_a[mask]
-            p4 = np.stack([pr[:, 0], pr[:, 2], pr[:, 1], pr[:, 3] + pr[:, 4]], axis=-1).argmax(-1)
-            gt_map = {0: 0, 2: 1, 1: 2, 4: 3}
-            gt4 = np.array([gt_map.get(int(c), 0) for c in yt], dtype=np.int64)
-            return unweighted_average_recall(gt4, p4, 4)[0]
-        return unweighted_average_recall(yt, yp, 5)[0]
 
     def _eval_slice(mask: np.ndarray) -> dict:
         n_spk = len(np.unique(spks_a[mask]))
@@ -143,12 +158,13 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
         ccc_a = concordance_correlation_coefficient(y_a_a[mask], p_a_a[mask])
         ccc_v = concordance_correlation_coefficient(y_v_a[mask], p_v_a[mask])
 
-        # Binary distress recall & PR-AUC on unambiguous 0 / >=0.65 targets
-        d_mask = mask & (y_bin_a >= 0.65)
-        d_rec = float(np.mean(p_dis_a[d_mask] >= 0.50)) if np.any(d_mask) else 0.0
-        d_valid = mask & ((y_bin_a == 0.0) | (y_bin_a >= 0.65))
+        # Binary distress recall at DEPLOYED tau + threshold-free PR-AUC & AUROC
+        d_mask = mask & (y_bin_a >= 0.5)
+        d_rec_tau = float(np.mean(p_dis_a[d_mask] >= deployed_tau)) if np.any(d_mask) else 0.0
+        d_valid = mask & (y_bin_a >= 0.0)
         gt_bin = (y_bin_a[d_valid] >= 0.5).astype(np.int64)
         pr_auc = float(average_precision_score(gt_bin, p_dis_a[d_valid])) if len(np.unique(gt_bin)) > 1 else 0.0
+        auroc = float(roc_auc_score(gt_bin, p_dis_a[d_valid])) if len(np.unique(gt_bin)) > 1 else 0.0
 
         ci_valid = bool(n_spk >= 2)
         return {
@@ -161,26 +177,35 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
             "uar_ci95": [round(uar_lo, 4), round(uar_hi, 4)] if ci_valid else [None, None],
             "arousal_ccc": round(ccc_a, 4),
             "valence_ccc": round(ccc_v, 4),
-            "distress_recall_at_0_50": round(d_rec, 4),
+            "deployed_tau": round(deployed_tau, 4),
+            "distress_recall_at_deployed_tau": round(d_rec_tau, 4),
             "binary_distress_pr_auc": round(pr_auc, 4),
+            "binary_distress_auroc": round(auroc, 4),
         }
 
     def _summarize_group(arr: np.ndarray, subset_mask: np.ndarray | None = None) -> dict:
         sub: dict[str, dict] = {}
-        uars, dis_recs = [], []
+        uars, dis_recs, pr_aucs = [], [], []
         base_m = np.ones(len(arr), dtype=bool) if subset_mask is None else subset_mask
         for val in sorted(np.unique(arr[base_m])):
             m = base_m & (arr == val)
             if m.sum() >= 5:
-                sub[str(val)] = _eval_slice(m)
-                uars.append(sub[str(val)]["uar"])
-                dis_recs.append(sub[str(val)]["distress_recall_at_0_50"])
+                sl = _eval_slice(m)
+                sub[str(val)] = sl
+                # Exclude single-speaker subgroups (n_speakers < 2) from delta_max to avoid N=1 distortion
+                if sl["ci_valid"]:
+                    uars.append(sl["uar"])
+                    dis_recs.append(sl["distress_recall_at_deployed_tau"])
+                    pr_aucs.append(sl["binary_distress_pr_auc"])
         delta_max = round(max(uars) - min(uars), 4) if len(uars) >= 2 else 0.0
         dis_delta_max = round(max(dis_recs) - min(dis_recs), 4) if len(dis_recs) >= 2 else 0.0
+        pr_delta_max = round(max(pr_aucs) - min(pr_aucs), 4) if len(pr_aucs) >= 2 else 0.0
         return {
             "subgroups": sub,
             "uar_delta_max": delta_max,
             "distress_recall_delta_max": dis_delta_max,
+            "binary_pr_auc_delta_max": pr_delta_max,
+            "delta_note": "Excludes single-speaker subgroups (n_speakers < 2) from delta_max while reporting them in subgroups.",
         }
 
     genders_a = np.array(genders)
@@ -188,14 +213,23 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
     en_mask = (corpora_a == "CREMA-D") | (corpora_a == "RAVDESS")
     hi_mask = corpora_a == "IITKGP-SEHSC"
 
-    report: dict[str, dict] = {
-        "model_used": "dual_branch_fp32.onnx" if use_db else "tier0_egemaps_fp32.onnx",
-        "gender": _summarize_group(genders_a),
+    model_label = (
+        "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble"
+        if (use_db and getattr(pred, "has_gbdt_ensemble", False))
+        else ("dual_branch_fp32.onnx" if use_db else "tier0_egemaps_fp32.onnx")
+    )
+
+    # Report unpooled public EN gender as top-level `gender` (avoiding Simpson's paradox mixing 5-class EN + 4-class HI)
+    en_gender_summary = _summarize_group(genders_a, subset_mask=en_mask if np.any(en_mask) else None)
+    report: dict = {
+        "model_used": model_label,
+        "deployed_tau_distress": round(deployed_tau, 4),
+        "gender": en_gender_summary,
         "age_band": _summarize_group(ages_a, subset_mask=en_mask if np.any(en_mask) else None),
         "corpus": _summarize_group(corpora_a),
     }
     if np.any(en_mask):
-        report["public_en_gender"] = _summarize_group(genders_a, subset_mask=en_mask)
+        report["public_en_gender"] = en_gender_summary
     if np.any(hi_mask):
         report["iitkgp_hindi_gender"] = _summarize_group(genders_a, subset_mask=hi_mask)
 

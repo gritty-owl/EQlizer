@@ -1,12 +1,13 @@
 """Same-Speaker Crossfaded Call Simulator for Call-Level Distress Recall & FAR (constraints.md §5 #5).
 
 Concatenates held-out clips from the SAME speaker with 150 ms raised-cosine crossfades
-so there are no digital step discontinuities, then streams 1 Hz through the real
+(realistic 50% clean PSTN + 50% noisy G.711 A-law mix) and streams 1 Hz through the real
 StreamingSession + SafetyGate v3.1 to measure:
-- Call-level distress recall
-- Call-level false-handoff rate (FAR) on non-distress calls
-- Median time-to-latch (seconds from distress segment onset)
-- Per-window uncertainty abstention rate
+- Call-level distress recall + 95% Wilson binomial CI
+- Separate non-distress call FAR (`fp / n_non_distress`), premature pre-onset rate (`prem_fp / n_distress`),
+  and combined non-distress exposure FAR (`(fp + prem_fp) / (n_non_distress + n_distress)`) + 95% CIs
+- All in-call latches (`latched_in_call`, including non-distress reasons like R-PERSISTENT-UNCERTAINTY)
+- Median time-to-latch (seconds from distress segment onset) & per-window abstention rate.
 """
 from __future__ import annotations
 
@@ -17,7 +18,13 @@ from pathlib import Path
 
 import numpy as np
 
-from runtime.audio_dsp import SR_8K
+from eval.metrics import wilson_binomial_ci_95
+from runtime.audio_dsp import (
+    SR_8K,
+    apply_telephony_bandpass_8k,
+    g711_alaw_codec,
+    sanitize_headroom_8k,
+)
 from runtime.audit_store import DPDPAuditStore
 from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors
@@ -25,7 +32,29 @@ from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.policy_engine import GateConfig
 from runtime.schemas import GateContext
 from runtime.stream_engine import StreamingSession
-from train.run_tier0_pipeline import _degrade_8k, _load_wav_8k
+from train.run_tier0_pipeline import _load_wav_8k
+
+
+def degrade_pstn_mix_8k(x_8k: np.ndarray, is_clean: bool, rng: np.random.Generator) -> np.ndarray:
+    """Realistic 50% clean PSTN (28-36 dB) + 50% noisy (8-16 dB) G.711 A-law telephony."""
+    bp = apply_telephony_bandpass_8k(sanitize_headroom_8k(x_8k))
+    cod = g711_alaw_codec(bp)
+    snr_db = float(rng.uniform(28.0, 36.0)) if is_clean else float(rng.uniform(8.0, 16.0))
+    sig_rms = float(np.sqrt(np.mean(cod * cod) + 1e-12))
+    noise = rng.normal(0.0, sig_rms / (10.0 ** (snr_db / 20.0)), size=len(cod)).astype(np.float32)
+    return np.clip(cod + noise, -1.0, 1.0).astype(np.float32)
+
+
+def is_unambiguous_distress_row(r: dict) -> bool | None:
+    """Return True for unambiguous distress, False for unambiguous non-distress, None for ambiguous (e.g. IITKGP fear)."""
+    if r.get("corpus") == "IITKGP-SEHSC":
+        emo = str(r.get("raw_emotion", "")).lower()
+        if emo == "sad":
+            return True
+        if emo == "fearful":
+            return None  # Exclude ambiguous 0.55 fear from non-distress call pool
+        return False
+    return r.get("state_label") == "distressed"
 
 
 def crossfade_concat(clips: list[np.ndarray], fade_ms: float = 150.0, sr: int = SR_8K) -> np.ndarray:
@@ -66,8 +95,10 @@ def simulate_calls_and_eval(
 
     by_spk: dict[str, dict[str, list[dict]]] = defaultdict(lambda: {"non_distress": [], "distress": []})
     for r in rows:
-        bucket = "distress" if r["state_label"] == "distressed" else "non_distress"
-        by_spk[r["speaker_id"]][bucket].append(r)
+        flag = is_unambiguous_distress_row(r)
+        if flag is None:
+            continue
+        by_spk[r["speaker_id"]]["distress" if flag else "non_distress"].append(r)
 
     speakers = sorted(s for s, d in by_spk.items() if d["non_distress"] and d["distress"])
     priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
@@ -93,6 +124,7 @@ def simulate_calls_and_eval(
             spk = speakers[c_idx % len(speakers)]
             nd_pool = by_spk[spk]["non_distress"]
             d_pool = by_spk[spk]["distress"]
+            is_clean_call = (c_idx % 2 == 0)
 
             chosen_clips: list[np.ndarray] = []
             distress_onset_sec: float | None = None
@@ -101,7 +133,7 @@ def simulate_calls_and_eval(
             for k in range(clips_per_call):
                 use_distress = (call_type == "distress") and (k >= clips_per_call // 2)
                 row = d_pool[int(rng.integers(0, len(d_pool)))] if use_distress else nd_pool[int(rng.integers(0, len(nd_pool)))]
-                wav = _degrade_8k(_load_wav_8k(row["wav_path"]), "test", rng)
+                wav = degrade_pstn_mix_8k(_load_wav_8k(row["wav_path"], apply_peak_norm=False), is_clean=is_clean_call, rng=rng)
                 if k == 0:
                     onset_samples = 0
                     cur_samples = len(wav)
@@ -137,7 +169,8 @@ def simulate_calls_and_eval(
                     total_voiced_windows += 1
                     if "R-UNCERTAIN-AUDIO" in out.decision.reason_codes:
                         abstain_windows += 1
-                if out.decision.account_locked_sqlite and latched_distress_at is None and latched_other_at is None:
+                # Track ALL in-call latches (both R-DISTRESS account locks and call-scoped latches!)
+                if out.decision.latched_in_call and latched_distress_at is None and latched_other_at is None:
                     if "R-DISTRESS" in out.decision.reason_codes:
                         latched_distress_at = out.observation.t_sec
                     else:
@@ -149,7 +182,6 @@ def simulate_calls_and_eval(
                 if call_type == "non_distress":
                     fp_calls += 1
             elif call_type == "distress" and latched_distress_at is not None:
-                # A latch at t_sec <= distress_onset_sec fired BEFORE any distress audio entered the buffer!
                 if distress_onset_sec is not None and latched_distress_at <= distress_onset_sec:
                     premature_fp_calls += 1
                 else:
@@ -159,13 +191,16 @@ def simulate_calls_and_eval(
             elif call_type == "non_distress" and latched_distress_at is not None:
                 fp_calls += 1
 
+    total_exposure = max(2 * n_calls_per_class, 1)
     recall = tp_calls / max(n_calls_per_class, 1)
     far = fp_calls / max(n_calls_per_class, 1)
     premature_rate = premature_fp_calls / max(n_calls_per_class, 1)
+    combined_far = (fp_calls + premature_fp_calls) / float(total_exposure)
     abstain_rate = abstain_windows / max(total_voiced_windows, 1)
 
     res = {
         "split": split,
+        "pstn_condition": "50pct_clean_28_36dB_50pct_noisy_8_16dB_g711_alaw",
         "tau_distress": tau_distress,
         "tau_hi": tau_hi,
         "k_hits": k_hits,
@@ -174,12 +209,17 @@ def simulate_calls_and_eval(
         "n_distress_calls": n_calls_per_class,
         "n_non_distress_calls": n_calls_per_class,
         "call_level_distress_recall": round(recall, 4),
+        "call_level_distress_recall_ci95": list(wilson_binomial_ci_95(tp_calls, n_calls_per_class)),
         "call_level_false_handoff_rate": round(far, 4),
+        "call_level_false_handoff_rate_ci95": list(wilson_binomial_ci_95(fp_calls, n_calls_per_class)),
         "premature_pre_onset_latch_rate": round(premature_rate, 4),
+        "premature_pre_onset_latch_rate_ci95": list(wilson_binomial_ci_95(premature_fp_calls, n_calls_per_class)),
+        "combined_non_distress_exposure_far": round(combined_far, 4),
+        "combined_non_distress_exposure_far_ci95": list(wilson_binomial_ci_95(fp_calls + premature_fp_calls, total_exposure)),
         "non_distress_reason_locks": non_distress_lock_calls,
         "median_time_to_latch_sec": round(float(np.median(time_to_latch_list)), 2) if time_to_latch_list else None,
         "uncertainty_abstention_rate": round(abstain_rate, 4),
-        "note": "Sample-accurate crossfaded onset tracking; premature pre-onset latches excluded from TPs.",
+        "note": "50/50 clean+noisy G.711 A-law; excludes ambiguous IITKGP fear from non-distress; tracks all in-call latches with 95% Wilson CIs.",
     }
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")

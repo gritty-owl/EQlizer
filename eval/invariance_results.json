@@ -1,29 +1,31 @@
 {
+  "model_used": "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble",
   "n_test_matched_clips": 192,
   "n_test_speakers": 14,
   "n_unique_sentences": 12,
   "matched_text_ablation": {
     "text_only_baseline_uar": 0.25,
-    "eqlizer_tier0_uar": 0.383,
-    "uar_gain_over_text": 0.133
+    "eqlizer_promoted_uar": 0.4289,
+    "eqlizer_tier0_uar": 0.4289,
+    "uar_gain_over_text": 0.1789
   },
   "time_reversed_stability": {
-    "arousal_forward_vs_reversed_pearson_r": 0.7478
+    "arousal_forward_vs_reversed_pearson_r": 0.9167
   },
   "lexical_sentence_probe": {
     "chance_accuracy": 0.0833,
-    "pre_grl_raw_egemaps93_accuracy": 0.4583,
-    "post_grl_probe_accuracy": 0.2031,
-    "ratio_to_chance": 2.438,
-    "relative_excess_leakage_reduction_pct": 68.06
+    "pre_grl_raw_egemaps93_accuracy": 0.5,
+    "post_grl_probe_accuracy": 0.2083,
+    "ratio_to_chance": 2.5,
+    "relative_excess_leakage_reduction_pct": 70.0
   },
   "bottleneck_128d_grl_ablation": {
     "bottleneck_dim": 128,
     "chance_accuracy": 0.0833,
-    "no_grl_lambda0_probe_accuracy": 0.4859,
-    "with_grl_probe_accuracy": 0.4195,
-    "bottleneck_excess_leakage_reduction_pct": 16.48,
-    "no_grl_test_uar": 0.4389,
-    "with_grl_test_uar": 0.454
+    "no_grl_lambda0_probe_accuracy": 0.482,
+    "with_grl_probe_accuracy": 0.3385,
+    "bottleneck_excess_leakage_reduction_pct": 35.98,
+    "no_grl_test_uar": 0.3912,
+    "with_grl_test_uar": 0.3977
   }
 }

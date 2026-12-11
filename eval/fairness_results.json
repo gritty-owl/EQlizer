@@ -1,42 +1,49 @@
 {
-  "model_used": "dual_branch_fp32.onnx",
+  "model_used": "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble",
+  "deployed_tau_distress": 0.25,
   "gender": {
     "subgroups": {
       "female": {
-        "n_clips": 884,
+        "n_clips": 524,
+        "n_speakers": 8,
+        "ci_valid": true,
+        "low_speaker_sample_warning": false,
+        "metric_type": "5class",
+        "uar": 0.4981,
+        "uar_ci95": [
+          0.4152,
+          0.5743
+        ],
+        "arousal_ccc": 0.6431,
+        "valence_ccc": 0.4824,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.4783,
+        "binary_distress_pr_auc": 0.5001,
+        "binary_distress_auroc": 0.7885
+      },
+      "male": {
+        "n_clips": 693,
         "n_speakers": 10,
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.4592,
+        "uar": 0.4452,
         "uar_ci95": [
-          0.3942,
-          0.5307
+          0.3429,
+          0.5388
         ],
-        "arousal_ccc": 0.6022,
-        "valence_ccc": 0.3374,
-        "distress_recall_at_0_50": 0.1705,
-        "binary_distress_pr_auc": 0.4417
-      },
-      "male": {
-        "n_clips": 1053,
-        "n_speakers": 12,
-        "ci_valid": true,
-        "low_speaker_sample_warning": false,
-        "metric_type": "5class",
-        "uar": 0.3875,
-        "uar_ci95": [
-          0.3502,
-          0.427
-        ],
-        "arousal_ccc": 0.5135,
-        "valence_ccc": 0.3707,
-        "distress_recall_at_0_50": 0.0588,
-        "binary_distress_pr_auc": 0.2683
+        "arousal_ccc": 0.6834,
+        "valence_ccc": 0.5907,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.2381,
+        "binary_distress_pr_auc": 0.3184,
+        "binary_distress_auroc": 0.8141
       }
     },
-    "uar_delta_max": 0.0717,
-    "distress_recall_delta_max": 0.1117
+    "uar_delta_max": 0.0529,
+    "distress_recall_delta_max": 0.2402,
+    "binary_pr_auc_delta_max": 0.1817,
+    "delta_note": "Excludes single-speaker subgroups (n_speakers < 2) from delta_max while reporting them in subgroups."
   },
   "age_band": {
     "subgroups": {
@@ -46,15 +53,17 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.4555,
+        "uar": 0.5018,
         "uar_ci95": [
-          0.3882,
-          0.5228
+          0.4237,
+          0.5608
         ],
-        "arousal_ccc": 0.6096,
-        "valence_ccc": 0.495,
-        "distress_recall_at_0_50": 0.2371,
-        "binary_distress_pr_auc": 0.387
+        "arousal_ccc": 0.6631,
+        "valence_ccc": 0.53,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.4227,
+        "binary_distress_pr_auc": 0.4696,
+        "binary_distress_auroc": 0.7925
       },
       "31-50": {
         "n_clips": 371,
@@ -62,15 +71,17 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.3721,
+        "uar": 0.3823,
         "uar_ci95": [
-          0.3162,
-          0.4434
+          0.3061,
+          0.5153
         ],
-        "arousal_ccc": 0.6112,
-        "valence_ccc": 0.4243,
-        "distress_recall_at_0_50": 0.2,
-        "binary_distress_pr_auc": 0.1944
+        "arousal_ccc": 0.6579,
+        "valence_ccc": 0.525,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.1,
+        "binary_distress_pr_auc": 0.1123,
+        "binary_distress_auroc": 0.7751
       },
       "50+": {
         "n_clips": 78,
@@ -78,19 +89,23 @@
         "ci_valid": false,
         "low_speaker_sample_warning": true,
         "metric_type": "5class",
-        "uar": 0.2775,
+        "uar": 0.3355,
         "uar_ci95": [
           null,
           null
         ],
-        "arousal_ccc": 0.3065,
-        "valence_ccc": 0.4989,
-        "distress_recall_at_0_50": 0.0,
-        "binary_distress_pr_auc": 0.2456
+        "arousal_ccc": 0.5307,
+        "valence_ccc": 0.5656,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.25,
+        "binary_distress_pr_auc": 0.5246,
+        "binary_distress_auroc": 0.9054
       }
     },
-    "uar_delta_max": 0.178,
-    "distress_recall_delta_max": 0.2371
+    "uar_delta_max": 0.1195,
+    "distress_recall_delta_max": 0.3227,
+    "binary_pr_auc_delta_max": 0.3573,
+    "delta_note": "Excludes single-speaker subgroups (n_speakers < 2) from delta_max while reporting them in subgroups."
   },
   "corpus": {
     "subgroups": {
@@ -100,15 +115,17 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.3705,
+        "uar": 0.4067,
         "uar_ci95": [
-          0.3413,
-          0.3987
+          0.3655,
+          0.4516
         ],
-        "arousal_ccc": 0.5726,
-        "valence_ccc": 0.4338,
-        "distress_recall_at_0_50": 0.1772,
-        "binary_distress_pr_auc": 0.2673
+        "arousal_ccc": 0.6362,
+        "valence_ccc": 0.4894,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.2911,
+        "binary_distress_pr_auc": 0.3187,
+        "binary_distress_auroc": 0.7834
       },
       "IITKGP-SEHSC": {
         "n_clips": 720,
@@ -116,15 +133,17 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "4class_leakfree",
-        "uar": 0.4281,
+        "uar": 0.401,
         "uar_ci95": [
-          0.3927,
-          0.4625
+          0.3229,
+          0.4792
         ],
-        "arousal_ccc": 0.4732,
-        "valence_ccc": 0.1191,
-        "distress_recall_at_0_50": 0.025,
-        "binary_distress_pr_auc": 0.3724
+        "arousal_ccc": 0.3859,
+        "valence_ccc": 0.0722,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.3083,
+        "binary_distress_pr_auc": 0.5163,
+        "binary_distress_auroc": 0.7734
       },
       "RAVDESS": {
         "n_clips": 192,
@@ -132,19 +151,23 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.5427,
+        "uar": 0.5771,
         "uar_ci95": [
-          0.4437,
-          0.6417
+          0.5385,
+          0.6062
         ],
-        "arousal_ccc": 0.7024,
-        "valence_ccc": 0.6271,
-        "distress_recall_at_0_50": 0.3438,
-        "binary_distress_pr_auc": 0.5005
+        "arousal_ccc": 0.747,
+        "valence_ccc": 0.6625,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.625,
+        "binary_distress_pr_auc": 0.698,
+        "binary_distress_auroc": 0.8594
       }
     },
-    "uar_delta_max": 0.1722,
-    "distress_recall_delta_max": 0.3188
+    "uar_delta_max": 0.1761,
+    "distress_recall_delta_max": 0.3339,
+    "binary_pr_auc_delta_max": 0.3793,
+    "delta_note": "Excludes single-speaker subgroups (n_speakers < 2) from delta_max while reporting them in subgroups."
   },
   "public_en_gender": {
     "subgroups": {
@@ -154,15 +177,17 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.4736,
+        "uar": 0.4981,
         "uar_ci95": [
-          0.3876,
-          0.5618
+          0.4152,
+          0.5743
         ],
-        "arousal_ccc": 0.594,
-        "valence_ccc": 0.5073,
-        "distress_recall_at_0_50": 0.3043,
-        "binary_distress_pr_auc": 0.4557
+        "arousal_ccc": 0.6431,
+        "valence_ccc": 0.4824,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.4783,
+        "binary_distress_pr_auc": 0.5001,
+        "binary_distress_auroc": 0.7885
       },
       "male": {
         "n_clips": 693,
@@ -170,19 +195,23 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.3866,
+        "uar": 0.4452,
         "uar_ci95": [
-          0.3325,
-          0.4451
+          0.3429,
+          0.5388
         ],
-        "arousal_ccc": 0.6214,
-        "valence_ccc": 0.4623,
-        "distress_recall_at_0_50": 0.0952,
-        "binary_distress_pr_auc": 0.147
+        "arousal_ccc": 0.6834,
+        "valence_ccc": 0.5907,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.2381,
+        "binary_distress_pr_auc": 0.3184,
+        "binary_distress_auroc": 0.8141
       }
     },
-    "uar_delta_max": 0.087,
-    "distress_recall_delta_max": 0.2091
+    "uar_delta_max": 0.0529,
+    "distress_recall_delta_max": 0.2402,
+    "binary_pr_auc_delta_max": 0.1817,
+    "delta_note": "Excludes single-speaker subgroups (n_speakers < 2) from delta_max while reporting them in subgroups."
   },
   "iitkgp_hindi_gender": {
     "subgroups": {
@@ -192,15 +221,17 @@
         "ci_valid": true,
         "low_speaker_sample_warning": true,
         "metric_type": "4class_leakfree",
-        "uar": 0.4521,
+        "uar": 0.4667,
         "uar_ci95": [
-          0.3958,
-          0.5083
+          0.3167,
+          0.6167
         ],
-        "arousal_ccc": 0.5854,
-        "valence_ccc": 0.0366,
-        "distress_recall_at_0_50": 0.0167,
-        "binary_distress_pr_auc": 0.3516
+        "arousal_ccc": 0.454,
+        "valence_ccc": 0.0503,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.5333,
+        "binary_distress_pr_auc": 0.6305,
+        "binary_distress_auroc": 0.8349
       },
       "male": {
         "n_clips": 360,
@@ -208,18 +239,22 @@
         "ci_valid": true,
         "low_speaker_sample_warning": true,
         "metric_type": "4class_leakfree",
-        "uar": 0.4042,
+        "uar": 0.3354,
         "uar_ci95": [
-          0.3917,
-          0.4167
+          0.3292,
+          0.3417
         ],
-        "arousal_ccc": 0.34,
-        "valence_ccc": 0.2,
-        "distress_recall_at_0_50": 0.0333,
-        "binary_distress_pr_auc": 0.4118
+        "arousal_ccc": 0.3012,
+        "valence_ccc": 0.0971,
+        "deployed_tau": 0.25,
+        "distress_recall_at_deployed_tau": 0.0833,
+        "binary_distress_pr_auc": 0.4357,
+        "binary_distress_auroc": 0.741
       }
     },
-    "uar_delta_max": 0.0479,
-    "distress_recall_delta_max": 0.0166
+    "uar_delta_max": 0.1313,
+    "distress_recall_delta_max": 0.45,
+    "binary_pr_auc_delta_max": 0.1948,
+    "delta_note": "Excludes single-speaker subgroups (n_speakers < 2) from delta_max while reporting them in subgroups."
   }
 }

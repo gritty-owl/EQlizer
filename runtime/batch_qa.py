@@ -76,14 +76,18 @@ def _read_channel_8k(wav_path: Path, channel_idx: int, require_stereo: bool = Fa
 
 def _decision_severity(dec) -> int:
     if dec.account_locked_sqlite:
-        return 5
+        return 7
     if dec.latched_in_call:
-        return 4
+        return 6
     if dec.action == "offer a restructuring option":
+        return 5
+    if "R-DISTRESS-CANDIDATE" in dec.reason_codes:
+        return 4
+    if "R-ELEVATED" in dec.reason_codes:
         return 3
-    if dec.action == "slow down and empathise":
-        return 2
     if dec.reason_codes == ("R-NORMAL",):
+        return 2
+    if "R-UNCERTAIN-AUDIO" in dec.reason_codes:
         return 1
     return 0
 
@@ -180,6 +184,7 @@ def run_batch_qa(
             egemaps_extractor=eg_ext,
             normaliser_priors=priors,
             gate_cfg=gate_cfg,
+            apply_dsp=False,  # _read_channel_8k already applied headroom + telephony bandpass once
         )
         peak_dec = None
         peak_sev = -1

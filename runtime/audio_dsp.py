@@ -80,25 +80,30 @@ def select_active_2_5s_window(pcm_8k: np.ndarray) -> tuple[np.ndarray, np.ndarra
 def sanitize_headroom_8k(
     pcm_8k: np.ndarray,
     clip_limit: float = 0.98,
-    target_rms: float = 0.06,
-    comp_exp: float = 0.75,
-    min_gain: float = 0.20,
-    max_boost: float = 4.0,
+    min_rms_floor: float = 0.008,
+    max_boost: float = 3.0,
     silence_rms: float = 1e-4,
 ) -> np.ndarray:
-    """ITU-T P.56-inspired soft telephony ALC normalizing cross-mic level shifts without destroying effort dynamics."""
+    """Headroom-safe peak limiter + anti-underflow floor preserving natural quiet-vs-loud effort dynamics.
+
+    Unlike aggressive per-clip ALC (which compresses quiet sad/resigned speech to the same RMS as
+    calm conversational speech), this leaves normal telephony levels untouched and only:
+    1. Attenuates clipping peaks above `clip_limit` (0.98).
+    2. Gently lifts ultra-quiet (< -42 dBFS) recordings up toward `min_rms_floor`.
+    """
     x = np.asarray(pcm_8k, dtype=np.float32)
     if len(x) == 0:
         return x
     peak = float(np.max(np.abs(x)))
     if not math.isfinite(peak) or peak <= 1e-8:
         return x
+    if peak > clip_limit:
+        return (x * (clip_limit / peak)).astype(np.float32)
     rms = float(np.sqrt(np.mean(x * x) + 1e-12))
-    if rms <= silence_rms:
-        return (x * (clip_limit / peak)).astype(np.float32) if peak > clip_limit else x
-    gain = min(max_boost, max(min_gain, (target_rms / rms) ** comp_exp))
-    gain = min(gain, clip_limit / peak)
-    return (x * gain).astype(np.float32)
+    if silence_rms < rms < min_rms_floor:
+        gain = min(max_boost, min_rms_floor / rms, clip_limit / peak)
+        return (x * gain).astype(np.float32)
+    return x
 
 
 def apply_telephony_bandpass_8k(pcm_8k: np.ndarray) -> np.ndarray:

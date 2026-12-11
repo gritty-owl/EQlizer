@@ -2,80 +2,84 @@
   "g711_alaw_8k": {
     "n_clips": 868,
     "n_speakers": 11,
-    "promoted_model": "dual_branch_fp32.onnx",
-    "time_reversed_arousal_r": 0.8951,
-    "abstention_rate": 0.0092,
+    "promoted_model": "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble",
+    "deployed_tau_distress": 0.25,
     "local_audio_148_zero_shot": {
       "n_clips": 148,
       "n_speakers": 7,
-      "dual_branch_uar_5class": 0.3304,
+      "time_reversed_arousal_r": 0.904,
+      "abstention_rate": 0.0,
+      "dual_branch_uar_5class": 0.425,
       "dual_branch_uar_speaker_ci95": [
-        0.2294,
-        0.4143
+        0.3857,
+        0.4607
       ],
       "dual_branch_per_class_recall": {
-        "calm_cooperative": 0.375,
-        "stressed": 0.0714,
-        "angry": 0.3929,
+        "calm_cooperative": 0.75,
+        "stressed": 0.0,
+        "angry": 0.75,
         "resigned": 0.0,
-        "distressed": 0.8125
+        "distressed": 0.625
       },
       "confusion_matrix_5x5": [
         [
-          12,
+          24,
           0,
-          1,
+          6,
           0,
-          19
+          2
         ],
         [
-          14,
-          2,
-          1,
-          1,
-          10
-        ],
-        [
-          8,
-          3,
+          9,
+          0,
           11,
           0,
-          6
+          8
         ],
         [
-          5,
-          0,
-          3,
-          0,
-          20
-        ],
-        [
-          4,
-          0,
           2,
           0,
-          26
+          21,
+          0,
+          5
+        ],
+        [
+          16,
+          0,
+          4,
+          0,
+          8
+        ],
+        [
+          7,
+          0,
+          5,
+          0,
+          20
         ]
       ],
-      "binary_distress_auroc": 0.7161,
-      "binary_distress_pr_auc": 0.372,
-      "tier0_uar_5class": 0.2964,
-      "matched_text_140_uar": 0.3357,
-      "contradiction_8_accuracy": 0.5,
-      "contradiction_distress_recall": 0.75,
-      "contradiction_calm_recall": 0.25,
+      "binary_distress_auroc": 0.757,
+      "binary_distress_pr_auc": 0.4788,
+      "tier0_uar_5class": 0.3991,
+      "matched_text_140_uar": 0.4286,
+      "contradiction_8_accuracy": 0.625,
+      "contradiction_distress_recall": 0.5,
+      "contradiction_calm_recall": 0.75,
       "language_fairness": {
-        "EN_uar": 0.3214,
-        "HI_uar": 0.3393,
-        "delta": 0.0179
+        "EN_uar": 0.4286,
+        "HI_uar": 0.4214,
+        "delta": 0.0071
       },
       "gender_fairness": {
-        "M_uar": 0.3131,
-        "F_uar": 0.45,
-        "delta": 0.1369,
-        "M_distress_recall_at_0_50": 0.3571,
-        "F_distress_recall_at_0_50": 0.0,
-        "distress_recall_delta": 0.3571,
+        "deployed_tau": 0.25,
+        "M_uar": 0.431,
+        "F_uar": 0.4,
+        "delta": 0.031,
+        "M_distress_recall_at_deployed_tau": 0.8214,
+        "F_distress_recall_at_deployed_tau": 0.75,
+        "distress_recall_delta": 0.0714,
+        "M_binary_auroc": 0.7679,
+        "F_binary_auroc": 0.7188,
         "n_male_speakers": 6,
         "n_female_speakers": 1,
         "low_speaker_sample_warning": true
@@ -84,26 +88,33 @@
     "iitkgp_hindi_unseen_2m2f": {
       "n_clips": 720,
       "n_speakers": 4,
-      "dual_branch_uar_4class_leakfree": 0.4375,
+      "time_reversed_arousal_r": 0.9296,
+      "abstention_rate": 0.0097,
+      "dual_branch_uar_4class_leakfree": 0.4031,
       "uar_speaker_ci95": [
-        0.3958,
-        0.4793
+        0.3271,
+        0.4786
       ],
       "per_class_recall_4class": {
-        "calm_cooperative": 0.3333,
-        "angry": 0.7583,
-        "fear_stressed": 0.0,
-        "sad_distressed": 0.6583
+        "calm_cooperative": 0.3292,
+        "angry": 0.9583,
+        "fear_stressed": 0.025,
+        "sad_distressed": 0.3
       },
-      "binary_distress_auroc": 0.7885,
-      "binary_distress_pr_auc": 0.3809,
+      "binary_distress_auroc": 0.7541,
+      "binary_distress_pr_auc": 0.512,
+      "sad_vs_neutral_auroc": 0.6006,
+      "neutral_to_distressed_rate": 0.0167,
       "gender_fairness": {
-        "M_uar": 0.425,
-        "F_uar": 0.45,
-        "delta": 0.025,
-        "M_distress_recall_at_0_50": 0.0,
-        "F_distress_recall_at_0_50": 0.0667,
-        "distress_recall_delta": 0.0667,
+        "deployed_tau": 0.25,
+        "M_uar": 0.3417,
+        "F_uar": 0.4646,
+        "delta": 0.1229,
+        "M_distress_recall_at_deployed_tau": 0.1,
+        "F_distress_recall_at_deployed_tau": 0.6,
+        "distress_recall_delta": 0.5,
+        "M_binary_auroc": 0.7336,
+        "F_binary_auroc": 0.8193,
         "n_male_speakers": 2,
         "n_female_speakers": 2,
         "low_speaker_sample_warning": true
@@ -113,80 +124,84 @@
   "amrnb_4.75k_babble10db": {
     "n_clips": 868,
     "n_speakers": 11,
-    "promoted_model": "dual_branch_fp32.onnx",
-    "time_reversed_arousal_r": 0.8435,
-    "abstention_rate": 0.0115,
+    "promoted_model": "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble",
+    "deployed_tau_distress": 0.25,
     "local_audio_148_zero_shot": {
       "n_clips": 148,
       "n_speakers": 7,
-      "dual_branch_uar_5class": 0.2964,
+      "time_reversed_arousal_r": 0.9402,
+      "abstention_rate": 0.0135,
+      "dual_branch_uar_5class": 0.2866,
       "dual_branch_uar_speaker_ci95": [
-        0.2571,
-        0.3322
+        0.2631,
+        0.321
       ],
       "dual_branch_per_class_recall": {
-        "calm_cooperative": 0.1562,
-        "stressed": 0.0,
-        "angry": 0.3571,
+        "calm_cooperative": 0.0625,
+        "stressed": 0.0357,
+        "angry": 0.9286,
         "resigned": 0.0,
-        "distressed": 0.9688
+        "distressed": 0.4062
       },
       "confusion_matrix_5x5": [
         [
-          5,
+          2,
+          0,
+          25,
+          0,
+          5
+        ],
+        [
           0,
           1,
+          21,
           0,
-          26
+          6
         ],
         [
-          5,
           0,
-          2,
           0,
-          21
+          26,
+          0,
+          2
         ],
         [
-          3,
-          2,
+          11,
+          0,
           10,
           0,
-          13
+          7
         ],
         [
           3,
           0,
+          16,
           0,
-          0,
-          25
-        ],
-        [
-          1,
-          0,
-          0,
-          0,
-          31
+          13
         ]
       ],
-      "binary_distress_auroc": 0.6107,
-      "binary_distress_pr_auc": 0.2776,
-      "tier0_uar_5class": 0.2554,
-      "matched_text_140_uar": 0.3,
-      "contradiction_8_accuracy": 0.5,
-      "contradiction_distress_recall": 1.0,
+      "binary_distress_auroc": 0.6592,
+      "binary_distress_pr_auc": 0.3614,
+      "tier0_uar_5class": 0.4214,
+      "matched_text_140_uar": 0.2929,
+      "contradiction_8_accuracy": 0.125,
+      "contradiction_distress_recall": 0.25,
       "contradiction_calm_recall": 0.0,
       "language_fairness": {
-        "EN_uar": 0.2696,
-        "HI_uar": 0.3232,
-        "delta": 0.0536
+        "EN_uar": 0.3,
+        "HI_uar": 0.2732,
+        "delta": 0.0268
       },
       "gender_fairness": {
-        "M_uar": 0.3048,
-        "F_uar": 0.25,
-        "delta": 0.0548,
-        "M_distress_recall_at_0_50": 0.1429,
-        "F_distress_recall_at_0_50": 0.0,
-        "distress_recall_delta": 0.1429,
+        "deployed_tau": 0.25,
+        "M_uar": 0.2798,
+        "F_uar": 0.35,
+        "delta": 0.0702,
+        "M_distress_recall_at_deployed_tau": 0.4643,
+        "F_distress_recall_at_deployed_tau": 1.0,
+        "distress_recall_delta": 0.5357,
+        "M_binary_auroc": 0.6661,
+        "F_binary_auroc": 0.8594,
         "n_male_speakers": 6,
         "n_female_speakers": 1,
         "low_speaker_sample_warning": true
@@ -195,26 +210,33 @@
     "iitkgp_hindi_unseen_2m2f": {
       "n_clips": 720,
       "n_speakers": 4,
-      "dual_branch_uar_4class_leakfree": 0.4469,
+      "time_reversed_arousal_r": 0.9282,
+      "abstention_rate": 0.0292,
+      "dual_branch_uar_4class_leakfree": 0.3906,
       "uar_speaker_ci95": [
-        0.404,
-        0.4896
+        0.3125,
+        0.4678
       ],
       "per_class_recall_4class": {
-        "calm_cooperative": 0.2042,
-        "angry": 0.7583,
-        "fear_stressed": 0.0,
-        "sad_distressed": 0.825
+        "calm_cooperative": 0.1667,
+        "angry": 0.9042,
+        "fear_stressed": 0.05,
+        "sad_distressed": 0.4417
       },
-      "binary_distress_auroc": 0.8073,
-      "binary_distress_pr_auc": 0.4165,
+      "binary_distress_auroc": 0.7878,
+      "binary_distress_pr_auc": 0.5365,
+      "sad_vs_neutral_auroc": 0.6432,
+      "neutral_to_distressed_rate": 0.1667,
       "gender_fairness": {
-        "M_uar": 0.4375,
-        "F_uar": 0.4562,
-        "delta": 0.0187,
-        "M_distress_recall_at_0_50": 0.05,
-        "F_distress_recall_at_0_50": 0.0333,
-        "distress_recall_delta": 0.0167,
+        "deployed_tau": 0.25,
+        "M_uar": 0.3146,
+        "F_uar": 0.4667,
+        "delta": 0.1521,
+        "M_distress_recall_at_deployed_tau": 0.3167,
+        "F_distress_recall_at_deployed_tau": 0.7833,
+        "distress_recall_delta": 0.4667,
+        "M_binary_auroc": 0.7863,
+        "F_binary_auroc": 0.8504,
         "n_male_speakers": 2,
         "n_female_speakers": 2,
         "low_speaker_sample_warning": true

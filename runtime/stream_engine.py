@@ -148,7 +148,10 @@ class StreamingSession:
             return StepOutput(obs, dec, None, dec.action)
 
         if self.apply_dsp:
-            chunk_8k = self._bp_filter.process(sanitize_headroom_8k(chunk_8k))
+            # Causal narrowband bandpass + peak clip guard only (never per-1s-chunk RMS boost,
+            # which pumps quiet breathing/pause chunks by +12 dB and corrupts 2.5 s effort dynamics).
+            chunk_clean = np.clip(np.asarray(chunk_8k, dtype=np.float32).reshape(-1), -0.98, 0.98)
+            chunk_8k = self._bp_filter.process(chunk_clean)
         self.ring.push(chunk_8k)
         needs_16k = hasattr(self.predictor, "wavlm_sess")
         if needs_16k:
@@ -221,7 +224,6 @@ class StreamingSession:
                 self._ema_d = d_raw
             out_a, out_v, out_p, out_d = self._ema_a, self._ema_v, self._ema_p, self._ema_d
 
-        lat_ms = (time.perf_counter() - t0) * 1000.0
         obs = WindowObservation(
             t_sec=self._t_sec,
             voiced_ratio=vad_m.voiced_ratio,
@@ -230,7 +232,7 @@ class StreamingSession:
             arousal=float(np.clip(out_a, -1.0, 1.0)) if math.isfinite(out_a) else float("nan"),
             valence=float(np.clip(out_v, -1.0, 1.0)) if math.isfinite(out_v) else float("nan"),
             probs=tuple(float(x) for x in out_p),
-            latency_ms=lat_ms,
+            latency_ms=0.0,
             mono_bleed_warning=mono_bleed_warning,
             distress_prob=(
                 float(np.clip(out_d, 0.0, 1.0))
@@ -262,4 +264,9 @@ class StreamingSession:
             if (dec.latched_in_call or dec.crm_staged_action is not None)
             else None
         )
+        # Measure full end-to-end 1 Hz latency INCLUDING SafetyGate + SQLite WAL commit + packet dispatch
+        from dataclasses import replace as _dc_replace
+
+        lat_ms = (time.perf_counter() - t0) * 1000.0
+        obs = _dc_replace(obs, latency_ms=lat_ms)
         return StepOutput(obs, dec, pkt, display_act)

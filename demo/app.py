@@ -1,11 +1,8 @@
-"""EQlizer v3.1 — Two-Tab Live Agent Copilot & Judge Telemetry Dashboard (Streamlit).
+"""EQlizer v3.3 — Two-Tab Live Agent Copilot & Judge Telemetry Dashboard (Streamlit).
 
-Loads the real trained ONNX FP32 model (`models/tier0_egemaps_fp32.onnx`, falling back to
-`models/dual_branch_fp32.onnx` or Stub) + codec-matched priors + real `openSMILE eGeMAPSv02`
-extractor, or replays zero-CPU pre-computed traces from `demo/cached_traces.json` under `--cached`.
-
-Run live:   streamlit run demo/app.py
-Run cached: streamlit run demo/app.py -- --cached
+Loads the promoted Dual-Branch v3 + <1 ms HistGBDT ONNX FP32 ensemble (`models/dual_branch_fp32.onnx`
++ `models/egemaps_gbdt_*.onnx`, falling back to Tier-0 or Stub) + codec-matched priors + real
+`openSMILE eGeMAPSv02` extractor, or replays zero-CPU pre-computed traces under `--cached`.
 """
 from __future__ import annotations
 
@@ -64,7 +61,13 @@ def _load_runtime_stack():
         priors = NormaliserPriors(mu_pop=d["mu_pop"], sigma_pop=d["sigma_pop"])
 
     if dual_file.exists():
-        return OnnxDualBranchPredictor(dual_file, n_threads=2), OpenSmileEGemapsExtractor(SR_8K), priors, "Dual-Branch v2 ONNX FP32 (eGeMAPS + 3-ch 8kHz Log-Mel SE-ResNet+BiGRU)"
+        pred = OnnxDualBranchPredictor(dual_file, n_threads=2)
+        lbl = (
+            "Dual-Branch v3 + <1 ms HistGBDT ONNX Ensemble (eGeMAPS + 3-ch 8kHz Log-Mel)"
+            if pred.has_gbdt_ensemble
+            else "Dual-Branch v3 ONNX FP32 (eGeMAPS + 3-ch 8kHz Log-Mel SE-ResNet+BiGRU)"
+        )
+        return pred, OpenSmileEGemapsExtractor(SR_8K), priors, lbl
     if tier0_file.exists():
         return OnnxTier0Predictor(tier0_file, n_threads=2), OpenSmileEGemapsExtractor(SR_8K), priors, "Tier-0 ONNX FP32 (eGeMAPS 93-d Residual Gated MLP + GRL)"
     return None, None, priors, "Stub Acoustic Predictor (No ONNX model found)"
@@ -154,14 +157,18 @@ def _amrnb_available() -> bool:
 
 def _decision_severity(dec) -> int:
     if dec.account_locked_sqlite:
-        return 5
+        return 7
     if dec.latched_in_call:
-        return 4
+        return 6
     if dec.action == "offer a restructuring option":
+        return 5
+    if "R-DISTRESS-CANDIDATE" in dec.reason_codes:
+        return 4
+    if "R-ELEVATED" in dec.reason_codes:
         return 3
-    if dec.action == "slow down and empathise":
-        return 2
     if dec.reason_codes == ("R-NORMAL",):
+        return 2
+    if "R-UNCERTAIN-AUDIO" in dec.reason_codes:
         return 1
     return 0
 
@@ -229,6 +236,7 @@ def _replay_cached_trace(
 
     for r in trace_rows:
         probs = tuple(float(r[s]) for s in STATE_NAMES)
+        d_prob = float(r["distress_prob"]) if "distress_prob" in r and r["distress_prob"] is not None else None
         obs = WindowObservation(
             t_sec=float(r["t_sec"]),
             voiced_ratio=float(r.get("voiced_ratio", 0.85)),
@@ -238,9 +246,10 @@ def _replay_cached_trace(
             valence=float(r["valence"]),
             probs=probs,
             latency_ms=0.0,
+            distress_prob=d_prob,
         )
         dec = gate.decide(obs, ctx)
-        store.log_decision(ctx, dec, model_version="eqlizer-v3.1-cached", legal_hold=dec.account_locked_sqlite)
+        store.log_decision(ctx, dec, model_version="eqlizer-v3.3-cached", legal_hold=dec.account_locked_sqlite)
         pkt = disp.build_handoff_packet(ctx, obs, dec) if (dec.latched_in_call or dec.crm_staged_action is not None) else None
         out = StepOutput(obs, dec, pkt, dec.action)
         last_out = out
@@ -255,6 +264,7 @@ def _replay_cached_trace(
                 "valence": obs.valence,
                 "snr_db": obs.snr_db,
                 "latency_ms": 0.0,
+                "distress_prob": d_prob if d_prob is not None else obs.probs[4],
                 "action": dec.action,
                 "display_action": dec.action,
                 "reason": ",".join(dec.reason_codes),
@@ -267,7 +277,7 @@ def _replay_cached_trace(
 
 
 def main() -> None:
-    st.set_page_config(page_title="EQlizer v3.1 — Acoustic Guardrail", layout="wide")
+    st.set_page_config(page_title="EQlizer v3.3.1 — Acoustic Guardrail", layout="wide")
     cli_cached = "--cached" in sys.argv
     cached_bundle = _load_cached_traces()
     gate_cfg, heldout_sweep_res = _load_operating_point()
@@ -280,7 +290,7 @@ def main() -> None:
     indian_clips = [] if cli_cached else _load_indian_test_clips()
     iitkgp_clips = [] if cli_cached else _load_iitkgp_test_clips()
 
-    st.title("EQlizer v3.1 — Voice-Only Affect & Fail-Closed Distress Guardrail")
+    st.title("EQlizer v3.3.1 — Voice-Only Affect & Fail-Closed Distress Guardrail")
     st.caption(
         f"Active Engine: **{model_label}** | Operating Point: `tau={gate_cfg.tau_distress}, "
         f"tau_hi={gate_cfg.tau_hi}, k={gate_cfg.k_hits}/{gate_cfg.n_window}` | Zero-ASR Runtime (AST-Enforced)"
@@ -409,6 +419,7 @@ def main() -> None:
                 egemaps_extractor=eg_ext,
                 normaliser_priors=priors,
                 gate_cfg=gate_cfg,
+                apply_dsp=(codec_mode == "Clean 8 kHz PCM"),  # Avoid double-bandpass on pre-degraded G.711/AMR WAVs
             )
             if selected_clip is not None:
                 wav = _load_and_degrade_wav(selected_clip["wav_path"], codec_mode, repeat_for_call=3)
@@ -426,6 +437,7 @@ def main() -> None:
                 if sev >= peak_sev:
                     peak_sev = sev
                     peak_out = out
+                d_val = out.observation.distress_prob if out.observation.distress_prob is not None else out.observation.probs[4]
                 rows.append(
                     {
                         "t_sec": out.observation.t_sec,
@@ -433,6 +445,7 @@ def main() -> None:
                         "valence": out.observation.valence,
                         "snr_db": out.observation.snr_db,
                         "latency_ms": out.observation.latency_ms,
+                        "distress_prob": d_val,
                         "action": out.decision.action,
                         "display_action": out.display_action,
                         "reason": ",".join(out.decision.reason_codes),
@@ -530,35 +543,45 @@ def main() -> None:
 
     with tab2:
         st.subheader("1 Hz Acoustic Affect Trace & Latency Telemetry")
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Latest Latency", f"{last_out.observation.latency_ms:.1f} ms")
+        p_dis_disp = (
+            last_out.observation.distress_prob
+            if last_out.observation.distress_prob is not None
+            else last_out.observation.probs[4]
+        )
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("E2E Latency (incl. WAL)", f"{last_out.observation.latency_ms:.1f} ms")
         m2.metric("Estimated SNR", f"{last_out.observation.snr_db:.1f} dB")
-        m3.metric("SQLite Account Lock", "LOCKED" if store.is_account_locked(ctx.borrower_token) else "OPEN")
-        m4.metric("Zero-ASR Guard", "VERIFIED (AST)")
+        m3.metric("p_distress_bin (vs tau)", f"{p_dis_disp:.2f} / {gate_cfg.tau_distress:.2f}")
+        m4.metric("SQLite Account Lock", "LOCKED" if store.is_account_locked(ctx.borrower_token) else "OPEN")
+        m5.metric("Zero-ASR Guard", "VERIFIED (AST)")
 
-        st.line_chart(df.set_index("t_sec")[["arousal", "valence"]])
-        st.bar_chart(df.set_index("t_sec")[list(STATE_NAMES)].iloc[-1])
+        trace_cols = ["arousal", "valence"] + (["distress_prob"] if "distress_prob" in df.columns else [])
+        st.line_chart(df.set_index("t_sec")[trace_cols])
+        # Display active/peak window 5-class probabilities aligned with Tab 1 guidance card
+        active_probs_df = pd.Series({STATE_NAMES[i]: last_out.observation.probs[i] for i in range(5)})
+        st.caption(f"5-Class Probabilities at Peak/Active Window (t = {last_out.observation.t_sec:.0f}s | argmax = `{STATE_NAMES[int(np.argmax(last_out.observation.probs))]}`)")
+        st.bar_chart(active_probs_df)
 
         st.subheader("Transparent 10,000-Call BFSI ROI & Break-Even Sensitivity")
-        meas_rec = float(heldout_sweep_res.get("call_level_distress_recall", 0.30))
-        meas_far = float(heldout_sweep_res.get("call_level_false_handoff_rate", 0.1333))
+        meas_rec = float(heldout_sweep_res.get("call_level_distress_recall", 0.50))
+        meas_far = float(heldout_sweep_res.get("combined_non_distress_exposure_far", heldout_sweep_res.get("call_level_false_handoff_rate", 0.08)))
         roi_preset = st.radio(
             "Operating Point Preset",
             [f"Measured Held-Out ({meas_rec:.0%} Recall / {meas_far:.1%} FAR)", "Target Production (80% Recall / 8% FAR)"],
             horizontal=True,
         )
         default_rec = meas_rec if roi_preset.startswith("Measured") else 0.80
-        default_far = min(max(meas_far, 0.02), 0.50) if roi_preset.startswith("Measured") else 0.08
+        default_far = min(max(meas_far, 0.0), 0.50) if roi_preset.startswith("Measured") else 0.08
         s1, s2, s3 = st.columns(3)
         r_prev = s1.slider("Escalation Prevention Rate (r_prevent)", 0.01, 0.25, 0.10, 0.01)
-        rec_val = s2.slider("Call-Level Distress Recall", 0.10, 0.95, float(round(default_rec, 2)), 0.05)
-        far_val = s3.slider("Call-Level False Handoff Rate (FAR)", 0.02, 0.50, float(round(default_far, 2)), 0.01)
-        roi = compute_bfsi_roi_economics(recall=rec_val, call_far=far_val, r_prevent=r_prev)
+        rec_val = s2.slider("Call-Level Distress Recall", 0.05, 0.95, float(round(min(max(default_rec, 0.05), 0.95), 2)), 0.05)
+        far_val = s3.slider("Call-Level False Handoff Rate (FAR)", 0.00, 0.50, float(round(default_far, 2)), 0.01)
+        roi = compute_bfsi_roi_economics(recall=rec_val, call_far=far_val, r_prevent=r_prev, false_freeze_slippage_cost_inr=250.0)
         rc1, rc2, rc3, rc4 = st.columns(4)
         rc1.metric("Alert Precision", f"{roi['alert_precision_pct']:.2f}%")
         rc2.metric("True Catches / False Handoffs", f"{int(roi['true_catches'])} / {int(roi['false_handoffs'])}")
-        rc3.metric("Break-Even / True Catch", f"₹{roi['breakeven_inr_per_true_catch']:.0f} ({roi['breakeven_r_prevent_pct']:.1f}%)")
-        rc4.metric("Illustrative Net Value / 10k", f"₹{roi['net_value_inr']:,.0f}")
+        rc3.metric("Phase 2/3 Live Routing ROI / 10k", f"₹{roi['phase2_3_distress_routing_net_value_inr']:,.0f}")
+        rc4.metric("Combined w/ Phase 1 Batch QA", f"₹{roi['combined_net_value_with_phase1_qa_inr']:,.0f}")
 
         st.subheader("Live SQLite Audit Log & Persisted CRM Events")
         a1, a2 = st.columns(2)

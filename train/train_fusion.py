@@ -118,6 +118,69 @@ def coarse_aware_ce_loss(
     return (total_w * per_item).sum() / total_w.sum().clamp(min=1e-6)
 
 
+def balanced_masked_ce_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    mask: torch.Tensor,
+    class_weights: torch.Tensor | None = None,
+    sample_weights: torch.Tensor | None = None,
+    label_smoothing: float = 0.04,
+) -> torch.Tensor:
+    """Masked balanced CE loss (e.g. fine-labeled EN 5-class head without coarse IITKGP overlap)."""
+    m = mask.bool().reshape(-1)
+    if not torch.any(m):
+        return logits.sum() * 0.0
+    l_m = logits[m]
+    t_m = targets[m]
+    ce = F.cross_entropy(l_m, t_m, reduction="none", label_smoothing=label_smoothing)
+    total_w = torch.ones_like(ce)
+    if class_weights is not None:
+        total_w = total_w * class_weights[t_m]
+    if sample_weights is not None:
+        total_w = total_w * sample_weights.reshape(-1)[m]
+    return (total_w * ce).sum() / total_w.sum().clamp(min=1e-6)
+
+
+def speaker_paired_margin_loss(
+    bin_logits: torch.Tensor,
+    speaker_ids: torch.Tensor,
+    pos_mask: torch.Tensor,
+    neg_mask: torch.Tensor,
+    margin: float = 0.85,
+) -> torch.Tensor:
+    """Within-speaker ranking loss forcing e.g. Hindi sad > Hindi neutral for the same voice."""
+    l1 = bin_logits.reshape(-1)
+    p_idx = torch.nonzero(pos_mask.bool().reshape(-1), as_tuple=False).reshape(-1)
+    n_idx = torch.nonzero(neg_mask.bool().reshape(-1), as_tuple=False).reshape(-1)
+    if len(p_idx) == 0 or len(n_idx) == 0:
+        return l1.sum() * 0.0
+    same_spk = speaker_ids[p_idx].unsqueeze(1) == speaker_ids[n_idx].unsqueeze(0)
+    if not torch.any(same_spk):
+        return l1.sum() * 0.0
+    diff = l1[p_idx].unsqueeze(1) - l1[n_idx].unsqueeze(0)
+    hinge = F.relu(margin - diff)[same_spk]
+    return hinge.mean()
+
+
+class HindiEmotionAuxHead(nn.Module):
+    """Train-time-only dedicated 6-class Hindi auxiliary head (dropped before ONNX export).
+
+    Supervises raw IITKGP-SEHSC Hindi emotions (neutral, happy, angry, disgust, fearful, sad)
+    directly on the shared bottleneck `z` so Indian prosody enriches `z` without dumping
+    sad/fear probability mass into 5-class `distressed` or collapsing `resigned`/`stressed`.
+    """
+
+    def __init__(self, bottleneck_dim: int, n_classes: int = 6) -> None:
+        super().__init__()
+        self.head = nn.Sequential(
+            nn.LayerNorm(bottleneck_dim),
+            nn.Linear(bottleneck_dim, n_classes),
+        )
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        return self.head(z)
+
+
 def binary_distress_loss(
     bin_logits: torch.Tensor,
     bin_targets: torch.Tensor,
@@ -458,6 +521,73 @@ def calibrate_multitask_heads(
         "post_bin_distress_brier": round(post_brier, 4),
         "val_bin_distress_pr_auc": round(pr_auc, 4),
     }
+
+
+def fit_platt_1d(
+    logits: np.ndarray | torch.Tensor,
+    targets: np.ndarray | torch.Tensor,
+    t_min: float = 0.5,
+) -> tuple[float, float, float, float]:
+    """Fit 2-parameter Platt scaling `(temp, bias)` on 1-D binary logits using L-BFGS."""
+    bl = torch.as_tensor(logits, dtype=torch.float32).reshape(-1).cpu()
+    bt = torch.as_tensor(targets, dtype=torch.float32).reshape(-1).cpu()
+    pre_p = torch.sigmoid(bl)
+    pre_brier = float(((pre_p - bt) ** 2).mean().item())
+
+    init_raw = math.log((1.0 - t_min) / (5.0 - 1.0))
+    raw_td = nn.Parameter(torch.tensor([init_raw], dtype=torch.float32))
+    raw_bd = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+    opt = torch.optim.LBFGS([raw_td, raw_bd], lr=0.25, max_iter=80, line_search_fn="strong_wolfe")
+
+    def _closure():
+        opt.zero_grad()
+        td = _smooth_temp(raw_td, t_min=t_min)
+        loss = (
+            F.binary_cross_entropy_with_logits((bl / td) + raw_bd, bt)
+            + 1e-3 * ((td - 1.0) ** 2).squeeze()
+            + 1e-3 * (raw_bd ** 2).squeeze()
+        )
+        loss.backward()
+        return loss
+
+    opt.step(_closure)
+    with torch.no_grad():
+        td_val = float(_smooth_temp(raw_td, t_min=t_min).item())
+        bd_val = float(raw_bd.item())
+        post_p = torch.sigmoid((bl / td_val) + bd_val)
+        post_brier = float(((post_p - bt) ** 2).mean().item())
+    return td_val, bd_val, pre_brier, post_brier
+
+
+def update_bn_stats(
+    model: nn.Module,
+    X_tr_np: np.ndarray,
+    M_tr_np: np.ndarray | None,
+    device: torch.device,
+    batch_size: int = 128,
+) -> None:
+    """Recompute clean BatchNorm running statistics after EMA weight loading (prevents BN drift)."""
+    bn_mods = [m for m in model.modules() if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))]
+    if not bn_mods:
+        return
+    momenta: dict[nn.Module, float | None] = {}
+    for m in bn_mods:
+        m.reset_running_stats()
+        momenta[m] = m.momentum
+        m.momentum = None  # Exact cumulative moving average across the clean pass
+    was_training = model.training
+    model.train()
+    with torch.no_grad():
+        for i in range(0, len(X_tr_np), batch_size):
+            xb = torch.from_numpy(X_tr_np[i : i + batch_size].astype(np.float32)).to(device)
+            if M_tr_np is not None:
+                mb = torch.from_numpy(M_tr_np[i : i + batch_size].astype(np.float32)).to(device)
+                model.forward_with_bottleneck(xb, mb)
+            else:
+                model.forward_with_bottleneck(xb)
+    for m, mom in momenta.items():
+        m.momentum = mom
+    model.train(was_training)
 
 
 def export_tier0_onnx(model: Tier0EGemapsMLP, out_path: str | Path) -> Path:

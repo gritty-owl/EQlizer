@@ -16,7 +16,7 @@ import soundfile as sf
 from eval.degrade import add_modulated_babble_noise, apply_amrnb_codec_8k, has_amrnb_encoder
 from runtime.audio_dsp import SR_8K, apply_telephony_bandpass_8k, g711_alaw_codec
 from runtime.audit_store import DPDPAuditStore
-from runtime.model_onnx import OnnxTier0Predictor
+from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.policy_engine import GateConfig
@@ -30,11 +30,13 @@ def _load_tuned_gate_cfg(root: Path) -> GateConfig:
     if sweep_p.exists():
         sel = json.loads(sweep_p.read_text(encoding="utf-8")).get("selected_val_operating_point", {})
         if sel:
+            tau_v = float(sel.get("tau", 0.35))
             return GateConfig(
-                tau_distress=float(sel.get("tau", 0.55)),
-                tau_hi=float(sel.get("tau_hi", 0.85)),
+                tau_distress=tau_v,
+                tau_hi=float(sel.get("tau_hi", 0.70)),
                 k_hits=int(sel.get("k", 3)),
                 n_window=int(sel.get("n", 5)),
+                quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau_v, 0.30))),
             )
     return GateConfig()
 
@@ -52,7 +54,12 @@ def prepare_assets(root: Path) -> Path:
 
     priors_d = np.load(root / "models" / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    pred = OnnxTier0Predictor(root / "models" / "tier0_egemaps_fp32.onnx", n_threads=2)
+    dual_path = root / "models" / "dual_branch_fp32.onnx"
+    pred = (
+        OnnxDualBranchPredictor(dual_path, n_threads=2)
+        if dual_path.exists()
+        else OnnxTier0Predictor(root / "models" / "tier0_egemaps_fp32.onnx", n_threads=2)
+    )
     ext = OpenSmileEGemapsExtractor(SR_8K)
     gate_cfg = _load_tuned_gate_cfg(root)
     use_amr = has_amrnb_encoder()
@@ -79,12 +86,14 @@ def prepare_assets(root: Path) -> Path:
                 egemaps_extractor=ext,
                 normaliser_priors=priors,
                 gate_cfg=gate_cfg,
+                apply_dsp=(codec == "clean_8k"),
             )
             max_p = 0.0
             latched = False
             for sec in range(len(pcm) // SR_8K):
                 out = s.step_1s(pcm[sec * SR_8K : (sec + 1) * SR_8K])
-                max_p = max(max_p, out.observation.probs[4])
+                p_eff = out.observation.distress_prob if out.observation.distress_prob is not None else out.observation.probs[4]
+                max_p = max(max_p, float(p_eff))
                 if out.decision.account_locked_sqlite:
                     latched = True
             st.close()
@@ -155,10 +164,12 @@ def prepare_assets(root: Path) -> Path:
                 egemaps_extractor=ext,
                 normaliser_priors=priors,
                 gate_cfg=gate_cfg,
+                apply_dsp=(codec == "clean_8k"),
             )
             trace = []
             for s in range(len(pcm) // SR_8K):
                 out = sess.step_1s(pcm[s * SR_8K : (s + 1) * SR_8K])
+                d_prob = out.observation.distress_prob if out.observation.distress_prob is not None else out.observation.probs[4]
                 trace.append(
                     {
                         "t_sec": out.observation.t_sec,
@@ -168,6 +179,7 @@ def prepare_assets(root: Path) -> Path:
                         "valence": round(out.observation.valence, 4),
                         "snr_db": round(out.observation.snr_db, 2),
                         "latency_ms": round(out.observation.latency_ms, 2),
+                        "distress_prob": round(float(d_prob), 4),
                         "action": out.decision.action,
                         "display_action": out.display_action,
                         "reason": ",".join(out.decision.reason_codes),
@@ -187,6 +199,7 @@ def prepare_assets(root: Path) -> Path:
                     "tau_hi": gate_cfg.tau_hi,
                     "k_hits": gate_cfg.k_hits,
                     "n_window": gate_cfg.n_window,
+                    "quad_min_p_distress": gate_cfg.quad_min_p_distress,
                 },
                 "trace": trace,
             }

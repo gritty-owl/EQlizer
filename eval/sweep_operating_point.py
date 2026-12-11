@@ -1,9 +1,10 @@
-"""Fast 1-Pass Validation Operating-Point Sweep for SafetyGate (constraints.md §10).
+"""Fast 1-Pass Recall-Constrained Validation Operating-Point Sweep for SafetyGate (constraints.md §10).
 
-Streams 24 validation crossfaded calls ONCE through the real ONNX pipeline, caches
-the 1 Hz WindowObservation traces in RAM, sweeps (tau_distress, tau_hi, k_hits, n_window)
-in milliseconds to minimize expected BFSI cost, then evaluates the frozen operating
-point ONCE on `split == 'test'` (saving `eval/call_sim_results.json`).
+Streams 24 validation crossfaded calls per class (50/50 clean+noisy G.711 A-law, unambiguous distress
+vs non-distress) ONCE through the real ONNX ensemble pipeline, caches 1 Hz WindowObservation traces,
+sweeps (tau_distress, tau_hi, k_hits, n_window) to maximize recall subject to FAR <= 12% (fixing the
+/n_val_per_cls denominator bug and removing the +Rs.35k Phase 1 QA constant from live routing), then
+evaluates the frozen operating point ONCE on `split == 'test'`.
 """
 from __future__ import annotations
 
@@ -14,7 +15,12 @@ from pathlib import Path
 
 import numpy as np
 
-from eval.call_sim import crossfade_concat, simulate_calls_and_eval
+from eval.call_sim import (
+    crossfade_concat,
+    degrade_pstn_mix_8k,
+    is_unambiguous_distress_row,
+    simulate_calls_and_eval,
+)
 from eval.metrics import compute_bfsi_roi_economics
 from runtime.audio_dsp import SR_8K
 from runtime.audit_store import DPDPAuditStore
@@ -24,7 +30,7 @@ from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.policy_engine import GateConfig, SafetyGate
 from runtime.schemas import GateContext, WindowObservation
 from runtime.stream_engine import StreamingSession
-from train.run_tier0_pipeline import _degrade_8k, _load_wav_8k
+from train.run_tier0_pipeline import _load_wav_8k
 
 
 def _collect_val_traces(manifest_csv: Path, models_dir: Path, n_calls_per_class: int = 24, clips_per_call: int = 8):
@@ -33,7 +39,10 @@ def _collect_val_traces(manifest_csv: Path, models_dir: Path, n_calls_per_class:
 
     by_spk: dict[str, dict[str, list[dict]]] = defaultdict(lambda: {"non_distress": [], "distress": []})
     for r in rows:
-        by_spk[r["speaker_id"]]["distress" if r["state_label"] == "distressed" else "non_distress"].append(r)
+        flag = is_unambiguous_distress_row(r)
+        if flag is None:
+            continue
+        by_spk[r["speaker_id"]]["distress" if flag else "non_distress"].append(r)
 
     speakers = sorted(s for s, d in by_spk.items() if d["non_distress"] and d["distress"])
     priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
@@ -55,13 +64,14 @@ def _collect_val_traces(manifest_csv: Path, models_dir: Path, n_calls_per_class:
             spk = speakers[c_idx % len(speakers)]
             nd_pool = by_spk[spk]["non_distress"]
             d_pool = by_spk[spk]["distress"]
+            is_clean_call = (c_idx % 2 == 0)
             clips = []
             onset_sec: float | None = None
             cur_samples = 0
             for k in range(clips_per_call):
                 use_d = (call_type == "distress") and (k >= clips_per_call // 2)
                 row = d_pool[int(rng.integers(0, len(d_pool)))] if use_d else nd_pool[int(rng.integers(0, len(nd_pool)))]
-                wav = _degrade_8k(_load_wav_8k(row["wav_path"]), "test", rng)
+                wav = degrade_pstn_mix_8k(_load_wav_8k(row["wav_path"], apply_peak_norm=False), is_clean=is_clean_call, rng=rng)
                 if k == 0:
                     onset_samples = 0
                     cur_samples = len(wav)
@@ -85,24 +95,25 @@ def _collect_val_traces(manifest_csv: Path, models_dir: Path, n_calls_per_class:
     return traces
 
 
-def run_operating_point_sweep(root: Path) -> dict:
+def run_operating_point_sweep(root: Path, max_far_cap: float = 0.12) -> dict:
     manifest = root / "data" / "processed" / "manifest_frozen.csv"
     models = root / "models"
     n_val_per_cls = 24
+    total_exposure = 2 * n_val_per_cls
     traces = _collect_val_traces(manifest, models, n_calls_per_class=n_val_per_cls, clips_per_call=8)
 
+    tau_grid = (0.125, 0.15, 0.175, 0.20, 0.225, 0.25, 0.275, 0.30, 0.325, 0.35, 0.375, 0.40, 0.45, 0.50, 0.55)
     candidates = [
         (tau, tau_hi, k, n)
-        for tau in (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60)
+        for tau in tau_grid
         for tau_hi in (0.55, 0.70, 0.85)
         for (k, n) in ((3, 5), (4, 6), (5, 7))
     ]
     sweep_rows = []
-    best_cfg, best_net_val = None, -1e18
 
     for tau, tau_hi, k, n in candidates:
         tp, fp, prem_fp = 0, 0, 0
-        q_min = max(tau, 0.30)
+        q_min = max(tau, 0.25)
         for call_type, onset_sec, obs_seq in traces:
             g = SafetyGate(cfg=GateConfig(tau_distress=tau, tau_hi=tau_hi, k_hits=k, n_window=n, quad_min_p_distress=q_min))
             ctx = GateContext(call_id="SWEEP", borrower_token="SPK_SWEEP")
@@ -110,7 +121,7 @@ def run_operating_point_sweep(root: Path) -> dict:
             first_other_lock = False
             for o in obs_seq:
                 dec = g.decide(o, ctx)
-                if dec.account_locked_sqlite:
+                if dec.latched_in_call:
                     if "R-DISTRESS" in dec.reason_codes:
                         first_dis_t = o.t_sec
                     else:
@@ -128,31 +139,62 @@ def run_operating_point_sweep(root: Path) -> dict:
                     fp += 1
 
         rec = tp / float(n_val_per_cls)
-        # Penalize both non-distress false alarms and premature pre-onset false latches
-        eff_far = (fp + prem_fp) / float(n_val_per_cls)
-        # Prevalence-weighted (1.5% distress base rate) BFSI unit economics objective!
-        roi = compute_bfsi_roi_economics(recall=rec, call_far=min(eff_far, 1.0))
-        net_val = roi["net_value_inr"]
+        non_dis_far = fp / float(n_val_per_cls)
+        prem_rate = prem_fp / float(n_val_per_cls)
+        # Exact combined non-distress exposure denominator: 24 full non-distress + 24 pre-onset prefixes = 48
+        combined_far = (fp + prem_fp) / float(total_exposure)
+
+        roi = compute_bfsi_roi_economics(
+            recall=rec,
+            call_far=combined_far,
+            false_freeze_slippage_cost_inr=250.0,
+        )
         entry = {
             "tau": tau,
             "tau_hi": tau_hi,
             "k": k,
             "n": n,
-            "quad_min_p_distress": q_min,
+            "quad_min_p_distress": round(q_min, 4),
             "val_recall": round(rec, 4),
-            "val_far": round(fp / float(n_val_per_cls), 4),
-            "val_premature_fp_rate": round(prem_fp / float(n_val_per_cls), 4),
+            "val_far": round(non_dis_far, 4),
+            "val_premature_fp_rate": round(prem_rate, 4),
+            "val_combined_exposure_far": round(combined_far, 4),
             "val_alert_precision_pct": roi["alert_precision_pct"],
-            "val_net_value_inr_per_10k": net_val,
+            "val_phase2_3_routing_net_inr_per_10k": roi["phase2_3_distress_routing_net_value_inr"],
+            "val_net_value_inr_per_10k": roi["net_value_inr"],
         }
         sweep_rows.append(entry)
-        if net_val > best_net_val or (
-            abs(net_val - best_net_val) < 1e-6 and rec > (best_cfg or {}).get("val_recall", -1.0)
-        ):
-            best_net_val = net_val
-            best_cfg = entry
 
-    assert best_cfg is not None
+    # Recall-constrained selection: maximize recall subject to non-distress FAR <= max_far_cap & combined FAR <= max_far_cap
+    feasible = [
+        r for r in sweep_rows
+        if r["val_far"] <= max_far_cap + 1e-9 and r["val_combined_exposure_far"] <= max_far_cap + 1e-9
+    ]
+    if feasible:
+        feasible.sort(
+            key=lambda r: (
+                -r["val_recall"],
+                -r["val_phase2_3_routing_net_inr_per_10k"],
+                r["val_combined_exposure_far"],
+                r["val_far"],
+                -r["tau"],
+            )
+        )
+        best_cfg = feasible[0]
+        top5 = feasible[:5]
+        selection_mode = f"max_recall_subject_to_far_le_{max_far_cap:.2f}"
+    else:
+        sweep_rows.sort(
+            key=lambda r: (
+                r["val_combined_exposure_far"],
+                -r["val_recall"],
+                -r["val_phase2_3_routing_net_inr_per_10k"],
+            )
+        )
+        best_cfg = sweep_rows[0]
+        top5 = sweep_rows[:5]
+        selection_mode = "fallback_min_combined_far"
+
     test_res = simulate_calls_and_eval(
         manifest,
         models,
@@ -166,19 +208,33 @@ def run_operating_point_sweep(root: Path) -> dict:
         n_window=int(best_cfg["n"]),
         quad_min_p_distress=float(best_cfg["quad_min_p_distress"]),
     )
-    eff_test_far = min(
-        float(test_res["call_level_false_handoff_rate"]) + float(test_res["premature_pre_onset_latch_rate"]),
-        1.0,
-    )
-    test_res["effective_call_far_incl_premature"] = round(eff_test_far, 4)
-    test_roi = compute_bfsi_roi_economics(
+    comb_test_far = float(test_res["combined_non_distress_exposure_far"])
+    test_roi_0 = compute_bfsi_roi_economics(
         recall=test_res["call_level_distress_recall"],
-        call_far=eff_test_far,
+        call_far=comb_test_far,
+        false_freeze_slippage_cost_inr=0.0,
     )
-    test_res["held_out_bfsi_roi_10k"] = test_roi
+    test_roi_250 = compute_bfsi_roi_economics(
+        recall=test_res["call_level_distress_recall"],
+        call_far=comb_test_far,
+        false_freeze_slippage_cost_inr=250.0,
+    )
+    test_roi_500 = compute_bfsi_roi_economics(
+        recall=test_res["call_level_distress_recall"],
+        call_far=comb_test_far,
+        false_freeze_slippage_cost_inr=500.0,
+    )
+    test_res["held_out_bfsi_roi_10k"] = test_roi_0
+    test_res["held_out_bfsi_roi_slippage_sensitivity_10k"] = {
+        "slippage_0_inr": test_roi_0["phase2_3_distress_routing_net_value_inr"],
+        "slippage_250_inr": test_roi_250["phase2_3_distress_routing_net_value_inr"],
+        "slippage_500_inr": test_roi_500["phase2_3_distress_routing_net_value_inr"],
+        "phase1_batch_qa_savings_inr": test_roi_0["phase1_batch_qa_savings_inr"],
+    }
 
-    top5 = sorted(sweep_rows, key=lambda r: (-r["val_net_value_inr_per_10k"], -r["val_recall"], r["val_far"]))[:5]
     out = {
+        "selection_objective": selection_mode,
+        "deployed_tau_distress": float(best_cfg["tau"]),
         "val_sweep_top5": top5,
         "selected_val_operating_point": best_cfg,
         "held_out_test_result": test_res,

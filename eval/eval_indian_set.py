@@ -1,10 +1,10 @@
-"""Held-Out Evaluation on the Indian Benchmark Suite (Promoted Dual-Branch v2 + Tier-0 v2):
+"""Held-Out Evaluation on the Indian Benchmark Suite (Promoted Dual-Branch v3 + GBDT Ensemble + Tier-0 v3):
 1. 148-Clip Zero-Shot Consented Indian Debt-Collection Set (`local_audio/`: 7 unseen speakers, 6M + 1F, EN + HI, Matched-Text + Contradiction)
 2. 720-Clip Held-Out Gender-Balanced `IITKGP-SEHSC` Hindi Test Split (4 unseen speakers: 2M + 2F, sessions 1..2, 15 fixed Hindi sentences)
 
-Strictly unpooled per-corpus reporting (no Simpson's Paradox pooling across disparate corpora),
-leak-free 4-class UAR + Binary Distress AUROC/PR-AUC on IITKGP-SEHSC, and full 5-class UAR +
-confusion matrix + Binary Distress AUROC/PR-AUC on untouched zero-shot `local_audio/`.
+Strictly unpooled per-corpus reporting (including unpooled time-reversed arousal r and abstention rate),
+evaluating distress recall at the DEPLOYED operating point tau from `eval/operating_point_sweep.json`
+alongside threshold-free AUROC and PR-AUC.
 """
 from __future__ import annotations
 
@@ -28,11 +28,28 @@ from runtime.audio_dsp import (
 from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
-from runtime.policy_engine import SafetyGate
+from runtime.policy_engine import GateConfig, SafetyGate
 from runtime.schemas import GateContext, STATE_NAMES, WindowObservation
 from train.run_tier0_pipeline import _load_wav_8k
 
 STATE_TO_IDX = {s: i for i, s in enumerate(STATE_NAMES)}
+
+
+def _load_deployed_gate_cfg(root: Path) -> GateConfig:
+    sweep_p = root / "eval" / "operating_point_sweep.json"
+    if sweep_p.exists():
+        d = json.loads(sweep_p.read_text(encoding="utf-8"))
+        sel = d.get("selected_val_operating_point", {})
+        if sel:
+            tau = float(sel.get("tau", 0.35))
+            return GateConfig(
+                tau_distress=tau,
+                tau_hi=float(sel.get("tau_hi", 0.70)),
+                k_hits=int(sel.get("k", 3)),
+                n_window=int(sel.get("n", 5)),
+                quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau, 0.30))),
+            )
+    return GateConfig()
 
 
 def _load_indian_eval_rows(root: Path) -> list[dict]:
@@ -52,6 +69,7 @@ def _load_indian_eval_rows(root: Path) -> list[dict]:
                     "gender": r["gender"],  # M / F
                     "clip_type": r["clip_type"],
                     "prompt_id": r["prompt_id"],
+                    "raw_emotion": r["elicited_state"],
                     "elicited_state": r["elicited_state"],
                     "binary_distress_target": 1.0 if r["elicited_state"] == "distressed" else 0.0,
                 }
@@ -65,6 +83,8 @@ def _load_indian_eval_rows(root: Path) -> list[dict]:
                     wav_p = Path(r["wav_path"])
                     if not wav_p.exists():
                         continue
+                    emo = str(r.get("raw_emotion", "")).lower()
+                    b_tgt = 1.0 if emo == "sad" else (-1.0 if emo == "fearful" else 0.0)
                     rows.append(
                         {
                             "source": "iitkgp_sehsc_test",
@@ -75,30 +95,48 @@ def _load_indian_eval_rows(root: Path) -> list[dict]:
                             "gender": "F" if r["gender"] == "female" else "M",
                             "clip_type": "matched_text_hi",
                             "prompt_id": f"IITKGP_S{r['sentence_id']}",
+                            "raw_emotion": emo,
                             "elicited_state": r["state_label"],
-                            "binary_distress_target": float(r.get("binary_distress_target", 0.0)),
+                            "binary_distress_target": b_tgt,
                         }
                     )
     return rows
 
 
-def _summarize_gender(yt: np.ndarray, p_cls: np.ndarray, p_dis: np.ndarray, spk_a: np.ndarray, gen_a: np.ndarray, n_cls: int = 5) -> dict:
+def _summarize_gender(
+    yt: np.ndarray,
+    p_cls: np.ndarray,
+    p_dis: np.ndarray,
+    y_bin: np.ndarray,
+    spk_a: np.ndarray,
+    gen_a: np.ndarray,
+    deployed_tau: float,
+    n_cls: int = 5,
+) -> dict:
     m_mask = gen_a == "M"
     f_mask = gen_a == "F"
     m_uar, _ = unweighted_average_recall(yt[m_mask], p_cls[m_mask], n_cls) if np.any(m_mask) else (0.0, {})
     f_uar, _ = unweighted_average_recall(yt[f_mask], p_cls[f_mask], n_cls) if np.any(f_mask) else (0.0, {})
-    dis_cls = n_cls - 1
-    m_dis_rec = float(np.mean(p_dis[m_mask & (yt == dis_cls)] >= 0.50)) if np.any(m_mask & (yt == dis_cls)) else 0.0
-    f_dis_rec = float(np.mean(p_dis[f_mask & (yt == dis_cls)] >= 0.50)) if np.any(f_mask & (yt == dis_cls)) else 0.0
+    m_pos = m_mask & (y_bin >= 0.5)
+    f_pos = f_mask & (y_bin >= 0.5)
+    m_dis_rec = float(np.mean(p_dis[m_pos] >= deployed_tau)) if np.any(m_pos) else 0.0
+    f_dis_rec = float(np.mean(p_dis[f_pos] >= deployed_tau)) if np.any(f_pos) else 0.0
+    m_val = m_mask & (y_bin >= 0.0)
+    f_val = f_mask & (y_bin >= 0.0)
+    m_auc = float(roc_auc_score((y_bin[m_val] >= 0.5).astype(int), p_dis[m_val])) if len(np.unique(y_bin[m_val] >= 0.5)) > 1 else 0.0
+    f_auc = float(roc_auc_score((y_bin[f_val] >= 0.5).astype(int), p_dis[f_val])) if len(np.unique(y_bin[f_val] >= 0.5)) > 1 else 0.0
     n_m_spk = int(len(np.unique(spk_a[m_mask]))) if np.any(m_mask) else 0
     n_f_spk = int(len(np.unique(spk_a[f_mask]))) if np.any(f_mask) else 0
     return {
+        "deployed_tau": round(deployed_tau, 4),
         "M_uar": round(m_uar, 4),
         "F_uar": round(f_uar, 4),
         "delta": round(abs(m_uar - f_uar), 4),
-        "M_distress_recall_at_0_50": round(m_dis_rec, 4),
-        "F_distress_recall_at_0_50": round(f_dis_rec, 4),
+        "M_distress_recall_at_deployed_tau": round(m_dis_rec, 4),
+        "F_distress_recall_at_deployed_tau": round(f_dis_rec, 4),
         "distress_recall_delta": round(abs(m_dis_rec - f_dis_rec), 4),
+        "M_binary_auroc": round(m_auc, 4),
+        "F_binary_auroc": round(f_auc, 4),
         "n_male_speakers": n_m_spk,
         "n_female_speakers": n_f_spk,
         "low_speaker_sample_warning": bool(n_m_spk < 3 or n_f_spk < 3),
@@ -107,6 +145,8 @@ def _summarize_gender(yt: np.ndarray, p_cls: np.ndarray, p_dis: np.ndarray, spk_
 
 def run_indian_eval(root: Path) -> dict:
     rows = _load_indian_eval_rows(root)
+    gate_cfg = _load_deployed_gate_cfg(root)
+    deployed_tau = float(gate_cfg.tau_distress)
 
     priors_d = np.load(root / "models" / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
@@ -121,14 +161,15 @@ def run_indian_eval(root: Path) -> dict:
 
     for cond in ("g711_alaw_8k", "amrnb_4.75k_babble10db"):
         y_true, y_bin, p_t0_cls, p_db_cls = [], [], [], []
-        p_db_probs, p_db_bin, p_t0_bin = [], [], []
-        a_db_fwd, a_db_rev, v_db_fwd = [], [], []
-        sources, spks, langs, genders, clip_types = [], [], [], [], []
-        n_abstain, n_active = 0, 0
+        p_db_probs, p_db_bin = [], []
+        a_db_fwd, a_db_rev = [], []
+        sources, spks, langs, genders, clip_types, raw_emos = [], [], [], [], [], []
+        abstain_flags, active_flags = [], []
 
         for r in rows:
-            vad = SobbingSafeVADTracker(sr=SR_8K)
-            gate = SafetyGate()
+            vad_f = SobbingSafeVADTracker(sr=SR_8K)
+            vad_r = SobbingSafeVADTracker(sr=SR_8K)
+            gate = SafetyGate(cfg=gate_cfg)
 
             x8 = _load_wav_8k(r["wav_abs"], apply_peak_norm=True)
             bp = apply_telephony_bandpass_8k(x8)
@@ -140,29 +181,30 @@ def run_indian_eval(root: Path) -> dict:
 
             w8, w16 = select_active_2_5s_window(x_deg)
             w8_rev, w16_rev = select_active_2_5s_window(x_deg[::-1].copy())
-            vm = vad.analyze_window(w8)
+            vm = vad_f.analyze_window(w8)
+            vm_rev = vad_r.analyze_window(w8_rev)
 
             f88 = np.nan_to_num(ext.extract(w8), nan=0.0)
             f88_rev = np.nan_to_num(ext.extract(w8_rev), nan=0.0)
             n93 = PriorClampedNormaliser(priors).transform(f88, is_voiced=(vm.voiced_ratio >= 0.15))
-            n93_rev = PriorClampedNormaliser(priors).transform(f88_rev, is_voiced=(vm.voiced_ratio >= 0.15))
+            n93_rev = PriorClampedNormaliser(priors).transform(f88_rev, is_voiced=(vm_rev.voiced_ratio >= 0.15))
 
             out0 = t0_pred.predict(w8, w16, n93)
-            pr0, bd0 = out0[2], (float(out0[3]) if len(out0) >= 4 else float(out0[2][4]))
+            pr0 = out0[2]
 
             out1 = db_pred.predict(w8, w16, n93)
             a1, v1, pr1, bd1 = out1[0], out1[1], out1[2], (float(out1[3]) if len(out1) >= 4 else float(out1[2][4]))
             out1_rev = db_pred.predict(w8_rev, w16_rev, n93_rev)
             a1_rev = out1_rev[0]
 
-            if vm.voiced_ratio >= 0.15:
-                n_active += 1
+            is_act = vm.voiced_ratio >= 0.15
+            is_abs = False
+            if is_act:
                 dec = gate.decide(
                     WindowObservation(1.0, vm.voiced_ratio, vm.pause_ratio, vm.snr_db, a1, v1, pr1, distress_prob=bd1),
                     GateContext(call_id="IND-EVAL", borrower_token=r["speaker_token"]),
                 )
-                if "R-UNCERTAIN-AUDIO" in dec.reason_codes:
-                    n_abstain += 1
+                is_abs = "R-UNCERTAIN-AUDIO" in dec.reason_codes
 
             st_idx = STATE_TO_IDX[r["elicited_state"]]
             y_true.append(st_idx)
@@ -171,15 +213,16 @@ def run_indian_eval(root: Path) -> dict:
             p_db_cls.append(int(np.argmax(pr1)))
             p_db_probs.append(pr1)
             p_db_bin.append(bd1)
-            p_t0_bin.append(bd0)
             a_db_fwd.append(a1)
             a_db_rev.append(a1_rev)
-            v_db_fwd.append(v1)
             sources.append(r["source"])
             spks.append(r["speaker_token"])
             langs.append(r["language"])
             genders.append(r["gender"])
             clip_types.append(r["clip_type"])
+            raw_emos.append(r["raw_emotion"])
+            active_flags.append(is_act)
+            abstain_flags.append(is_abs)
 
             if cond == "g711_alaw_8k":
                 csv_export_rows.append(
@@ -209,13 +252,18 @@ def run_indian_eval(root: Path) -> dict:
         p1 = np.array(p_db_cls, dtype=np.int64)
         pr1_a = np.array(p_db_probs, dtype=np.float32)
         bd1_a = np.array(p_db_bin, dtype=np.float32)
+        af_a = np.array(a_db_fwd, dtype=np.float32)
+        ar_a = np.array(a_db_rev, dtype=np.float32)
         src_a = np.array(sources)
         spk_a = np.array(spks)
         lang_a = np.array(langs)
         gen_a = np.array(genders)
         ctype_a = np.array(clip_types)
+        remo_a = np.array(raw_emos)
+        act_a = np.array(active_flags, dtype=bool)
+        abs_a = np.array(abstain_flags, dtype=bool)
 
-        # 1. Zero-shot local_audio (148 clips) full 5-class + binary distress metrics
+        # 1. Zero-shot local_audio (148 clips) full 5-class + binary distress metrics (unpooled!)
         loc_mask = src_a == "local_audio"
         loc_db_uar, loc_db_per = unweighted_average_recall(yt[loc_mask], p1[loc_mask], 5)
         loc_t0_uar, _ = unweighted_average_recall(yt[loc_mask], p0[loc_mask], 5)
@@ -226,6 +274,8 @@ def run_indian_eval(root: Path) -> dict:
         loc_gt_bin = (yt[loc_mask] == 4).astype(np.int64)
         loc_auroc = float(roc_auc_score(loc_gt_bin, bd1_a[loc_mask]))
         loc_prauc = float(average_precision_score(loc_gt_bin, bd1_a[loc_mask]))
+        loc_rev_r = float(pearsonr(af_a[loc_mask], ar_a[loc_mask]).statistic)
+        loc_abs = float(np.sum(abs_a[loc_mask]) / max(int(np.sum(act_a[loc_mask])), 1))
 
         mt_mask = loc_mask & (ctype_a == "matched_text")
         co_mask = loc_mask & (ctype_a == "contradiction")
@@ -236,9 +286,8 @@ def run_indian_eval(root: Path) -> dict:
 
         loc_en_uar, _ = unweighted_average_recall(yt[loc_mask & (lang_a == "EN")], p1[loc_mask & (lang_a == "EN")], 5)
         loc_hi_uar, _ = unweighted_average_recall(yt[loc_mask & (lang_a == "HI")], p1[loc_mask & (lang_a == "HI")], 5)
-        rev_r = float(pearsonr(a_db_fwd, a_db_rev).statistic)
 
-        # 2. IITKGP-SEHSC unseen test (4 speakers: 2M + 2F) leak-free 4-class + binary distress
+        # 2. IITKGP-SEHSC unseen test (4 speakers: 2M + 2F) leak-free 4-class + binary distress (unpooled!)
         iit_mask = src_a == "iitkgp_sehsc_test"
         iit_sub = None
         if np.any(iit_mask):
@@ -250,31 +299,48 @@ def run_indian_eval(root: Path) -> dict:
             _, iit_lo, iit_hi = speaker_bootstrap_ci(
                 gt4_hi, p4_hi, spk_a[iit_mask], lambda a, b: unweighted_average_recall(a, b, 4)[0], n_boot=400
             )
-            hi_valid_b = iit_mask & ((yb == 0.0) | (yb >= 0.65))
+            hi_valid_b = iit_mask & (yb >= 0.0)
             hi_gt_b = (yb[hi_valid_b] >= 0.5).astype(np.int64)
             hi_auroc = float(roc_auc_score(hi_gt_b, bd1_a[hi_valid_b]))
             hi_prauc = float(average_precision_score(hi_gt_b, bd1_a[hi_valid_b]))
+            hi_ns_m = iit_mask & np.isin(remo_a, ["neutral", "sad"])
+            hi_ns_auc = float(roc_auc_score((remo_a[hi_ns_m] == "sad").astype(int), bd1_a[hi_ns_m]))
+            hi_neu_dis = float(np.mean(p1[iit_mask & (remo_a == "neutral")] == 4))
+            hi_rev_r = float(pearsonr(af_a[iit_mask], ar_a[iit_mask]).statistic)
+            hi_abs = float(np.sum(abs_a[iit_mask]) / max(int(np.sum(act_a[iit_mask])), 1))
             names4 = ("calm_cooperative", "angry", "fear_stressed", "sad_distressed")
             iit_sub = {
                 "n_clips": int(iit_mask.sum()),
                 "n_speakers": int(len(np.unique(spk_a[iit_mask]))),
+                "time_reversed_arousal_r": round(hi_rev_r, 4),
+                "abstention_rate": round(hi_abs, 4),
                 "dual_branch_uar_4class_leakfree": round(iit_uar4, 4),
                 "uar_speaker_ci95": [round(iit_lo, 4), round(iit_hi, 4)],
                 "per_class_recall_4class": {names4[k]: round(v, 4) for k, v in iit_per4.items()},
                 "binary_distress_auroc": round(hi_auroc, 4),
                 "binary_distress_pr_auc": round(hi_prauc, 4),
-                "gender_fairness": _summarize_gender(gt4_hi, p4_hi, bd1_a[iit_mask], spk_a[iit_mask], gen_a[iit_mask], n_cls=4),
+                "sad_vs_neutral_auroc": round(hi_ns_auc, 4),
+                "neutral_to_distressed_rate": round(hi_neu_dis, 4),
+                "gender_fairness": _summarize_gender(
+                    gt4_hi, p4_hi, bd1_a[iit_mask], yb[iit_mask], spk_a[iit_mask], gen_a[iit_mask], deployed_tau, n_cls=4
+                ),
             }
 
+        model_label = (
+            "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble"
+            if getattr(db_pred, "has_gbdt_ensemble", False)
+            else "dual_branch_fp32.onnx"
+        )
         cond_results[cond] = {
             "n_clips": len(rows),
             "n_speakers": int(len(np.unique(spk_a))),
-            "promoted_model": "dual_branch_fp32.onnx",
-            "time_reversed_arousal_r": round(rev_r, 4),
-            "abstention_rate": round(n_abstain / max(n_active, 1), 4),
+            "promoted_model": model_label,
+            "deployed_tau_distress": round(deployed_tau, 4),
             "local_audio_148_zero_shot": {
                 "n_clips": int(loc_mask.sum()),
                 "n_speakers": int(len(np.unique(spk_a[loc_mask]))),
+                "time_reversed_arousal_r": round(loc_rev_r, 4),
+                "abstention_rate": round(loc_abs, 4),
                 "dual_branch_uar_5class": round(loc_db_uar, 4),
                 "dual_branch_uar_speaker_ci95": [round(loc_lo, 4), round(loc_hi, 4)],
                 "dual_branch_per_class_recall": {STATE_NAMES[k]: round(v, 4) for k, v in loc_db_per.items()},
@@ -292,7 +358,7 @@ def run_indian_eval(root: Path) -> dict:
                     "delta": round(abs(loc_en_uar - loc_hi_uar), 4),
                 },
                 "gender_fairness": _summarize_gender(
-                    yt[loc_mask], p1[loc_mask], bd1_a[loc_mask], spk_a[loc_mask], gen_a[loc_mask], n_cls=5
+                    yt[loc_mask], p1[loc_mask], bd1_a[loc_mask], yb[loc_mask], spk_a[loc_mask], gen_a[loc_mask], deployed_tau, n_cls=5
                 ),
             },
             "iitkgp_hindi_unseen_2m2f": iit_sub,

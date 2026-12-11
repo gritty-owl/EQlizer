@@ -322,3 +322,79 @@ def test_p2_full_audio_to_dual_branch_onnx_parity(tmp_path) -> None:
     assert float(np.max(np.abs(av_pt.numpy()[0] - np.array([a_ox, v_ox])))) < 1e-4
     assert float(np.max(np.abs(p_pt.numpy()[0] - np.array(p_ox)))) < 1e-4
     assert abs(float(bd_pt.numpy()[0, 0]) - bd_ox) < 1e-4
+
+
+def test_p3_histgbdt_onnx_parity_and_ensemble_blending(tmp_path) -> None:
+    """Verify native ai.onnx.ml HistGBDT export (<1e-5 parity) and Dual-Branch+GBDT ensemble blending."""
+    import json
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from runtime.audio_dsp import extract_logmel_deltas_8k
+    from runtime.model_onnx import OnnxDualBranchPredictor
+    from train.export_gbdt_onnx import export_hgb_5class_onnx, export_hgb_binary_onnx
+    from train.train_fusion import DualBranchAcousticNet, export_dual_branch_onnx
+
+    rng = np.random.default_rng(1234)
+    X_tr = rng.normal(0, 1.0, (250, 93)).astype(np.float32)
+    y5 = rng.integers(0, 5, size=250)
+    y2 = (y5 == 4).astype(int)
+
+    hgb5 = HistGradientBoostingClassifier(max_iter=20, max_depth=3, random_state=0).fit(X_tr, y5)
+    hgb2 = HistGradientBoostingClassifier(max_iter=20, max_depth=3, random_state=0).fit(X_tr, y2)
+
+    torch.manual_seed(77)
+    db = DualBranchAcousticNet(egemaps_dim=93, in_mel_channels=3).eval()
+    db_path = export_dual_branch_onnx(db, tmp_path / "dual_branch_fp32.onnx")
+    export_hgb_5class_onnx(hgb5, tmp_path / "egemaps_gbdt_5cls.onnx", n_features=93, temperature=1.0)
+    export_hgb_binary_onnx(hgb2, tmp_path / "egemaps_gbdt_bin.onnx", n_features=93, temp=1.0, bias=0.0)
+    (tmp_path / "ensemble_config.json").write_text(
+        json.dumps({"w_gbdt_cls": 0.40, "w_gbdt_bin": 0.50}), encoding="utf-8"
+    )
+
+    pred = OnnxDualBranchPredictor(db_path, n_threads=2)
+    assert pred.has_gbdt_ensemble is True
+
+    pcm = rng.normal(0, 0.1, 20_000).astype(np.float32)
+    w8, w16 = prepare_2_5s_window(pcm)
+    feat = rng.normal(0, 1.0, 93).astype(np.float32)
+    mel = extract_logmel_deltas_8k(w8)[None, :, :, :]
+
+    with torch.no_grad():
+        _, p_nn, bd_nn = db(torch.from_numpy(feat).unsqueeze(0), torch.from_numpy(mel))
+    p_g5 = np.clip(hgb5.predict_proba(feat.reshape(1, -1))[0], 1e-6, 1.0)
+    p_g2 = float(np.clip(hgb2.predict_proba(feat.reshape(1, -1))[0, 1], 1e-6, 1.0 - 1e-6))
+    p_nn_c = np.clip(p_nn.numpy()[0].astype(np.float64), 1e-6, 1.0)
+    b_nn_c = float(np.clip(float(bd_nn.numpy()[0, 0]), 1e-6, 1.0 - 1e-6))
+    lp = 0.60 * np.log(p_nn_c) + 0.40 * np.log(p_g5)
+    lp -= lp.max()
+    exp_p = np.exp(lp)
+    exp_p = exp_p / exp_p.sum()
+    lb = 0.50 * np.log(b_nn_c / (1.0 - b_nn_c)) + 0.50 * np.log(p_g2 / (1.0 - p_g2))
+    exp_b = float(1.0 / (1.0 + np.exp(-lb)))
+
+    _, _, p_ox, bd_ox = pred.predict(w8, w16, feat)
+    assert float(np.max(np.abs(exp_p - np.array(p_ox)))) < 1e-4
+    assert abs(exp_b - bd_ox) < 1e-4
+
+
+def test_p3_wilson_ci_and_separated_roi_and_severity() -> None:
+    """Verify Wilson 95% CIs, separated Phase 1 vs Phase 2/3 ROI, and R-UNCERTAIN-AUDIO severity ordering."""
+    from eval.metrics import compute_bfsi_roi_economics, wilson_binomial_ci_95
+    from runtime.batch_qa import _decision_severity
+    from runtime.schemas import GateDecision
+
+    lo, hi = wilson_binomial_ci_95(3, 30)
+    assert 0.0 < lo < 0.10 < hi < 0.30
+    lo0, hi0 = wilson_binomial_ci_95(0, 30)
+    assert lo0 == 0.0 and 0.05 < hi0 < 0.20
+
+    roi = compute_bfsi_roi_economics(recall=0.60, call_far=0.08, false_freeze_slippage_cost_inr=250.0)
+    assert roi["phase1_batch_qa_savings_inr"] == 35_000.0
+    assert roi["tp_review_cost_inr"] > 0.0
+    assert roi["false_freeze_slippage_total_inr"] > 0.0
+    assert roi["phase2_3_distress_routing_net_value_inr"] < roi["combined_net_value_with_phase1_qa_inr"]
+
+    d_unc = GateDecision("slow down and empathise", ("R-UNCERTAIN-AUDIO",), False, False, "TIER2_LOW_SNR_QA", True)
+    d_nrm = GateDecision("continue", ("R-NORMAL",), False, False, "NONE", False)
+    d_ele = GateDecision("slow down and empathise", ("R-ELEVATED",), False, False, "NONE", False)
+    d_cnd = GateDecision("slow down and empathise", ("R-DISTRESS-CANDIDATE",), False, False, "NONE", False)
+    assert _decision_severity(d_cnd) > _decision_severity(d_ele) > _decision_severity(d_nrm) > _decision_severity(d_unc)

@@ -70,10 +70,12 @@ def run_grl_bottleneck_ablation(
         import torch
         from runtime.normaliser import transform_speaker_corpus
         from train.train_fusion import (
+            HindiEmotionAuxHead,
             MaskedSentenceAdversary,
             Tier0EGemapsMLP,
+            balanced_masked_ce_loss,
+            binary_distress_loss,
             ccc_loss,
-            focal_ce_loss,
             ganin_lambda,
         )
     except Exception:
@@ -129,17 +131,32 @@ def run_grl_bottleneck_ablation(
     priors = NormaliserPriors(mu_pop=pd_np["mu_pop"], sigma_pop=pd_np["sigma_pop"])
     X_93 = np.stack([PriorClampedNormaliser(priors).transform(x, is_voiced=True) for x in X_raw], axis=0)
     X_93[tr] = transform_speaker_corpus(X_raw[tr], spks[tr], priors, simulate_call_resets=True, seed=42)
+    X_93[te] = transform_speaker_corpus(X_raw[te], spks[te], priors, simulate_call_resets=False, seed=42)
 
+    raw_emos = np.array([str(r.get("raw_emotion", "")).lower() for r in rows])
+    hi_emo_map = {"neutral": 0, "happy": 1, "angry": 2, "disgust": 3, "fearful": 4, "sad": 5}
+    y_hi_raw = np.array([hi_emo_map.get(e, 0) for e in raw_emos], dtype=np.int64)
+    y_bin_clean = np.where(
+        corpora == "IITKGP-SEHSC",
+        np.where(raw_emos == "sad", 1.0, np.where(raw_emos == "fearful", -1.0, 0.0)),
+        np.where(y_cls == 4, 1.0, 0.0),
+    ).astype(np.float32)
+
+    en_tr = tr & (corpora != "IITKGP-SEHSC")
+    en_te = te & (corpora != "IITKGP-SEHSC")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    counts = np.bincount(y_cls[tr], minlength=5).astype(np.float32)
-    w_np = np.sqrt(counts.sum() / np.maximum(counts, 1.0))
+    counts = np.bincount(y_cls[en_tr], minlength=5).astype(np.float32)
+    w_np = np.clip((counts.sum() / np.maximum(counts, 1.0)) ** 0.65, 0.50, 2.80)
     w_np = w_np / float(np.mean(w_np))
-    w_np[4] *= 1.25
     cls_w = torch.tensor(w_np, dtype=torch.float32, device=device)
 
     X_tr_t = torch.from_numpy(X_93[tr]).to(device)
     y_av_tr_t = torch.from_numpy(y_av[tr]).to(device)
     y_cls_tr_t = torch.from_numpy(y_cls[tr]).to(device)
+    y_bin_tr_t = torch.from_numpy(y_bin_clean[tr]).to(device)
+    y_hi_tr_t = torch.from_numpy(y_hi_raw[tr]).to(device)
+    cls5_m_tr_t = torch.from_numpy((corpora[tr] != "IITKGP-SEHSC").astype(np.float32)).to(device)
+    hi_m_tr_t = torch.from_numpy((corpora[tr] == "IITKGP-SEHSC").astype(np.float32)).to(device)
     y_sent_en_tr_t = torch.from_numpy(y_sent_en[tr]).to(device)
     y_sent_hi_tr_t = torch.from_numpy(y_sent_hi[tr]).to(device)
     m_crema_tr_t = torch.from_numpy(m_crema[tr]).to(device)
@@ -148,46 +165,53 @@ def run_grl_bottleneck_ablation(
     def _train_and_probe(max_lam: float) -> tuple[float, float]:
         torch.manual_seed(42)
         m = Tier0EGemapsMLP(in_dim=93, bottleneck_dim=128, n_classes=5).to(device)
+        hi_aux = HindiEmotionAuxHead(bottleneck_dim=128, n_classes=6).to(device)
         adv_en = MaskedSentenceAdversary(bottleneck_dim=128, n_sentences=12).to(device)
         adv_hi = MaskedSentenceAdversary(bottleneck_dim=128, n_sentences=15).to(device)
         opt = torch.optim.AdamW(
-            list(m.parameters()) + list(adv_en.parameters()) + list(adv_hi.parameters()),
+            list(m.parameters()) + list(hi_aux.parameters()) + list(adv_en.parameters()) + list(adv_hi.parameters()),
             lr=1.2e-3,
-            weight_decay=1e-2,
+            weight_decay=1.5e-2,
         )
         for ep in range(epochs):
             m.train()
+            hi_aux.train()
             adv_en.train()
             adv_hi.train()
             lam = ganin_lambda(ep / max(epochs - 1, 1), max_lam=max_lam) if max_lam > 0.0 else 0.0
             perm = torch.randperm(len(X_tr_t), device=device)
             for i in range(0, len(X_tr_t), 128):
                 idx = perm[i : i + 128]
-                if len(idx) < 2:
+                if len(idx) < 4:
                     continue
-                av_p, logits, _, z = m.forward_with_bottleneck(X_tr_t[idx])
-                loss = ccc_loss(av_p, y_av_tr_t[idx]) + focal_ce_loss(logits, y_cls_tr_t[idx], class_weights=cls_w, gamma=1.5)
+                av_p, logits, bin_log, z = m.forward_with_bottleneck(X_tr_t[idx])
+                en_m = cls5_m_tr_t[idx] > 0.5
+                l_av = ccc_loss(av_p[en_m], y_av_tr_t[idx][en_m]) if int(en_m.sum().item()) >= 4 else ccc_loss(av_p, y_av_tr_t[idx])
+                l_cls = balanced_masked_ce_loss(logits, y_cls_tr_t[idx], cls5_m_tr_t[idx], class_weights=cls_w)
+                l_hi = balanced_masked_ce_loss(hi_aux(z), y_hi_tr_t[idx], hi_m_tr_t[idx])
+                l_bin = binary_distress_loss(bin_log, y_bin_tr_t[idx], pos_weight=2.2)
+                loss = l_av + 1.15 * l_cls + 0.55 * l_hi + 1.20 * l_bin
                 if max_lam > 0.0:
                     ce_en = torch.nn.functional.cross_entropy(adv_en(z, lam), y_sent_en_tr_t[idx], reduction="none")
-                    loss = loss + 0.25 * (ce_en * m_crema_tr_t[idx]).sum() / m_crema_tr_t[idx].sum().clamp(min=1.0)
+                    loss = loss + 0.20 * (ce_en * m_crema_tr_t[idx]).sum() / m_crema_tr_t[idx].sum().clamp(min=1.0)
                     if float(m_iitkgp_tr_t[idx].sum().item()) > 0.0:
                         ce_hi = torch.nn.functional.cross_entropy(adv_hi(z, lam), y_sent_hi_tr_t[idx], reduction="none")
-                        loss = loss + 0.25 * (ce_hi * m_iitkgp_tr_t[idx]).sum() / m_iitkgp_tr_t[idx].sum().clamp(min=1.0)
+                        loss = loss + 0.20 * (ce_hi * m_iitkgp_tr_t[idx]).sum() / m_iitkgp_tr_t[idx].sum().clamp(min=1.0)
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
         m.eval()
         with torch.no_grad():
             _, _, _, z_tr = m.forward_with_bottleneck(torch.from_numpy(X_93[crema_tr]).to(device))
-            _, log_te, _, z_te = m.forward_with_bottleneck(torch.from_numpy(X_93[crema_te]).to(device))
-            _, log_all_te, _, _ = m.forward_with_bottleneck(torch.from_numpy(X_93[te]).to(device))
+            _, _, _, z_te = m.forward_with_bottleneck(torch.from_numpy(X_93[crema_te]).to(device))
+            _, log_en_te, _, _ = m.forward_with_bottleneck(torch.from_numpy(X_93[en_te]).to(device))
         probe = LogisticRegression(max_iter=800).fit(z_tr.cpu().numpy(), y_sent[crema_tr])
         p_acc = float(np.mean(probe.predict(z_te.cpu().numpy()) == y_sent[crema_te]))
-        uar_te, _ = unweighted_average_recall(y_cls[te], log_all_te.argmax(-1).cpu().numpy(), 5)
+        uar_te, _ = unweighted_average_recall(y_cls[en_te], log_en_te.argmax(-1).cpu().numpy(), 5)
         return p_acc, uar_te
 
     no_grl_acc, no_grl_uar = _train_and_probe(max_lam=0.0)
-    with_grl_acc, with_grl_uar = _train_and_probe(max_lam=0.40)
+    with_grl_acc, with_grl_uar = _train_and_probe(max_lam=0.35)
     chance = 1.0 / 12.0
     ex_no = max(no_grl_acc - chance, 1e-6)
     ex_with = max(with_grl_acc - chance, 0.0)
@@ -307,12 +331,19 @@ def run_invariance_suite(
 
     bottleneck_ablation = run_grl_bottleneck_ablation(manifest_csv, models_dir)
 
+    model_used = (
+        "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble"
+        if (dual_path.exists() and getattr(pred, "has_gbdt_ensemble", False))
+        else ("dual_branch_fp32.onnx" if dual_path.exists() else "tier0_egemaps_fp32.onnx")
+    )
     results = {
+        "model_used": model_used,
         "n_test_matched_clips": len(te_rows),
         "n_test_speakers": len({r["speaker_id"] for r in te_rows}),
         "n_unique_sentences": n_unique_sents,
         "matched_text_ablation": {
             "text_only_baseline_uar": round(text_uar, 4),
+            "eqlizer_promoted_uar": round(eq_uar, 4),
             "eqlizer_tier0_uar": round(eq_uar, 4),
             "uar_gain_over_text": round(eq_uar - text_uar, 4),
         },

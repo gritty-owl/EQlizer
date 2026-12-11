@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import json
+import tempfile
 import time
 from pathlib import Path
 
@@ -43,30 +44,35 @@ def run_300s_benchmark(root: Path) -> dict:
         else OnnxTier0Predictor(root / "models" / "tier0_egemaps_fp32.onnx", n_threads=2)
     )
     ext = OpenSmileEGemapsExtractor(SR_8K)
-    store = DPDPAuditStore(":memory:")
+    with tempfile.TemporaryDirectory() as td:
+        wal_db = Path(td) / "bench_dpdp_audit.db"
+        store = DPDPAuditStore(wal_db)
 
-    ctx = GateContext(call_id="BENCH-300S", borrower_token="SPK_BENCH", consent=ConsentFlags())
-    sess = StreamingSession(ctx=ctx, audit_store=store, predictor=pred, egemaps_extractor=ext, normaliser_priors=priors)
+        ctx = GateContext(call_id="BENCH-300S", borrower_token="SPK_BENCH", consent=ConsentFlags())
+        sess = StreamingSession(ctx=ctx, audit_store=store, predictor=pred, egemaps_extractor=ext, normaliser_priors=priors)
 
-    # Warmup 5 chunks
-    for s in range(5):
-        sess.step_1s(long_pcm[s * SR_8K : (s + 1) * SR_8K])
+        # Warmup 5 chunks
+        for s in range(5):
+            sess.step_1s(long_pcm[s * SR_8K : (s + 1) * SR_8K])
 
-    wall_lats = []
-    cpu_t0 = time.process_time()
-    wall_t0 = time.perf_counter()
-    for s in range(5, 300):
-        out = sess.step_1s(long_pcm[s * SR_8K : (s + 1) * SR_8K])
-        wall_lats.append(out.observation.latency_ms)
-    total_cpu_s = time.process_time() - cpu_t0
-    total_wall_s = time.perf_counter() - wall_t0
-    store.close()
+        wall_lats = []
+        cpu_t0 = time.process_time()
+        wall_t0 = time.perf_counter()
+        for s in range(5, 300):
+            out = sess.step_1s(long_pcm[s * SR_8K : (s + 1) * SR_8K])
+            wall_lats.append(out.observation.latency_ms)
+        total_cpu_s = time.process_time() - cpu_t0
+        total_wall_s = time.perf_counter() - wall_t0
+        store.close()
 
     n_chunks = len(wall_lats)
     core_sec_per_call_sec = total_cpu_s / float(n_chunks)
     concurrent_64core = int((64.0 * 0.70) / max(core_sec_per_call_sec, 1e-4))  # 70% target CPU headroom
 
     report = {
+        "sqlite_mode": "real_disk_wal",
+        "includes_safetygate_and_wal_commit": True,
+        "has_gbdt_ensemble": bool(getattr(pred, "has_gbdt_ensemble", False)),
         "n_continuous_1hz_chunks": n_chunks,
         "p50_ms": round(float(np.percentile(wall_lats, 50)), 2),
         "p95_ms": round(float(np.percentile(wall_lats, 95)), 2),

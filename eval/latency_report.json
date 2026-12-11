@@ -1,11 +1,14 @@
 {
+  "sqlite_mode": "real_disk_wal",
+  "includes_safetygate_and_wal_commit": true,
+  "has_gbdt_ensemble": true,
   "n_continuous_1hz_chunks": 295,
-  "p50_ms": 61.66,
-  "p95_ms": 91.43,
-  "max_ms": 107.21,
-  "total_wall_sec": 18.96,
-  "total_cpu_sec": 37.28,
-  "core_sec_per_call_sec": 0.1264,
-  "est_concurrent_calls_64core_at_70pct_util": 354,
+  "p50_ms": 50.08,
+  "p95_ms": 56.25,
+  "max_ms": 65.03,
+  "total_wall_sec": 14.93,
+  "total_cpu_sec": 29.55,
+  "core_sec_per_call_sec": 0.1002,
+  "est_concurrent_calls_64core_at_70pct_util": 447,
   "sla_500ms_pass": true
 }

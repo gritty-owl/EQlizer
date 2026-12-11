@@ -99,6 +99,18 @@ def krippendorff_alpha(ratings: np.ndarray, level: str = "interval") -> float:
     return float(1.0 - d_o / d_e) if d_e > 1e-12 else 1.0
 
 
+def wilson_binomial_ci_95(k: int, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
+    """Wilson score 95% binomial confidence interval for k successes in n trials."""
+    if n <= 0:
+        return 0.0, 0.0
+    p = float(k) / float(n)
+    z2 = z * z
+    denom = 1.0 + z2 / float(n)
+    center = (p + z2 / (2.0 * float(n))) / denom
+    half = (z / denom) * float(np.sqrt((p * (1.0 - p) + z2 / (4.0 * float(n))) / float(n)))
+    return round(max(0.0, center - half), 4), round(min(1.0, center + half), 4)
+
+
 def compute_bfsi_roi_economics(
     n_calls: int = 10_000,
     distress_prevalence: float = 0.015,
@@ -109,24 +121,44 @@ def compute_bfsi_roi_economics(
     qa_savings_inr: float = 35_000.0,
     review_minutes: float = 4.0,
     agent_cost_per_min_inr: float = 12.0,
+    false_freeze_slippage_cost_inr: float = 0.0,
+    missed_distress_fn_cost_inr: float = 0.0,
 ) -> dict[str, float]:
-    """Explicit transparent unit economics + alert precision & break-even calculator."""
+    """Explicit transparent unit economics separating Phase 1 Batch QA from Phase 2/3 live routing."""
     n_distress = n_calls * distress_prevalence
     n_non_distress = n_calls - n_distress
     tp = n_distress * recall
+    fn = n_distress * max(0.0, 1.0 - recall)
     fp = n_non_distress * call_far
     precision = tp / max(tp + fp, 1e-9)
-    review_cost = fp * review_minutes * agent_cost_per_min_inr
+    review_cost_per_alert = review_minutes * agent_cost_per_min_inr
+    fp_review_cost = fp * review_cost_per_alert
+    tp_review_cost = tp * review_cost_per_alert
+    total_review_cost = fp_review_cost + tp_review_cost
+    slippage_cost = fp * false_freeze_slippage_cost_inr
+    fn_cost = fn * missed_distress_fn_cost_inr
     escalation_savings = tp * r_prevent * ombudsman_cost_inr
-    net_value = escalation_savings + qa_savings_inr - review_cost
-    breakeven_loss_per_tp = review_cost / max(tp, 1e-9)
+    # Legacy combined net_value_inr kept backward-compatible for existing unit tests
+    net_value = escalation_savings + qa_savings_inr - fp_review_cost
+    # Honest Phase 2/3 live distress-routing ROI (excludes Phase 1 QA gift; includes TP+FP review + slippage + FN cost)
+    phase2_3_routing_net = escalation_savings - total_review_cost - slippage_cost - fn_cost
+    breakeven_loss_per_tp = fp_review_cost / max(tp, 1e-9)
     breakeven_r_prevent = breakeven_loss_per_tp / max(ombudsman_cost_inr, 1e-9)
     return {
         "true_catches": round(tp, 1),
+        "missed_distress_fn": round(fn, 1),
         "false_handoffs": round(fp, 1),
         "alert_precision_pct": round(100.0 * precision, 2),
         "escalation_savings_inr": round(escalation_savings, 2),
-        "false_handoff_review_cost_inr": round(review_cost, 2),
+        "false_handoff_review_cost_inr": round(fp_review_cost, 2),
+        "tp_review_cost_inr": round(tp_review_cost, 2),
+        "total_alert_review_cost_inr": round(total_review_cost, 2),
+        "false_freeze_slippage_cost_inr_per_fp": round(false_freeze_slippage_cost_inr, 2),
+        "false_freeze_slippage_total_inr": round(slippage_cost, 2),
+        "missed_distress_fn_cost_total_inr": round(fn_cost, 2),
+        "phase1_batch_qa_savings_inr": round(qa_savings_inr, 2),
+        "phase2_3_distress_routing_net_value_inr": round(phase2_3_routing_net, 2),
+        "combined_net_value_with_phase1_qa_inr": round(phase2_3_routing_net + qa_savings_inr, 2),
         "net_value_inr": round(net_value, 2),
         "breakeven_inr_per_true_catch": round(breakeven_loss_per_tp, 2),
         "breakeven_r_prevent_pct": round(100.0 * breakeven_r_prevent, 2),
