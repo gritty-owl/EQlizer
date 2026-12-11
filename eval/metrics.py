@@ -39,6 +39,26 @@ def unweighted_average_recall(y_true: np.ndarray, y_pred: np.ndarray, n_classes:
     return uar, per_cls
 
 
+def expected_calibration_error(probs: np.ndarray, y_true: np.ndarray, n_bins: int = 10) -> float:
+    """Top-label Expected Calibration Error (ECE) over probability simplex."""
+    p = np.asarray(probs, dtype=np.float64)
+    yt = np.asarray(y_true, dtype=np.int64)
+    if len(yt) == 0:
+        return 0.0
+    conf = np.max(p, axis=1)
+    pred = np.argmax(p, axis=1)
+    acc = (pred == yt).astype(np.float64)
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = float(len(yt))
+    for i in range(n_bins):
+        lo, hi = edges[i], edges[i + 1]
+        mask = (conf >= lo) & (conf <= hi if i == n_bins - 1 else conf < hi)
+        if np.any(mask):
+            ece += (float(np.sum(mask)) / n) * abs(float(np.mean(acc[mask])) - float(np.mean(conf[mask])))
+    return float(ece)
+
+
 def speaker_bootstrap_ci(
     y_true: np.ndarray,
     y_pred: np.ndarray,

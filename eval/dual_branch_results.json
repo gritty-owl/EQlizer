@@ -1,30 +1,60 @@
 {
-  "n_train": 5406,
-  "n_val": 1220,
-  "n_test": 1217,
-  "temperature": 0.5912,
-  "onnx_path": "D:\\EQlizer\\models\\dual_branch_fp32.onnx",
+  "n_train_views": 29676,
+  "n_val": 2720,
+  "n_test": 2717,
+  "temperature": 0.8109,
+  "onnx_path": "C:\\Users\\YASH PANCHAL\\Documents\\EQlizer\\models\\dual_branch_fp32.onnx",
   "dual_branch_metrics": {
-    "arousal_ccc": 0.594,
-    "valence_ccc": 0.4128,
-    "uar_5class": 0.3822,
+    "arousal_ccc": 0.499,
+    "valence_ccc": 0.538,
+    "accuracy_5class": 0.5399,
+    "ece": 0.0943,
+    "uar_5class": 0.5087,
+    "macro_f1": 0.4414,
+    "distressed_f1": 0.3613,
     "uar_speaker_ci95": [
-      0.337,
-      0.4203
+      0.4415,
+      0.5691
     ],
     "per_class_recall": {
-      "0": 0.6194,
-      "1": 0.2015,
-      "2": 0.5611,
-      "3": 0.0968,
-      "4": 0.4324
+      "0": 0.5667,
+      "1": 0.3825,
+      "2": 0.6736,
+      "3": 0.5484,
+      "4": 0.3723
     },
-    "distressed_recall_cls4": 0.4324
+    "distressed_recall_cls4": 0.3723,
+    "by_corpus": {
+      "CREMA-D": {
+        "n": 1025,
+        "accuracy": 0.6498,
+        "uar": 0.439,
+        "arousal_ccc": 0.5882,
+        "valence_ccc": 0.4855,
+        "distressed_recall": 0.2152
+      },
+      "IITKGP-SEHSC": {
+        "n": 1500,
+        "accuracy": 0.47,
+        "uar": 0.4237,
+        "arousal_ccc": 0.432,
+        "valence_ccc": 0.2016,
+        "distressed_recall": 0.4
+      },
+      "RAVDESS": {
+        "n": 192,
+        "accuracy": 0.5,
+        "uar": 0.55,
+        "arousal_ccc": 0.6911,
+        "valence_ccc": 0.6615,
+        "distressed_recall": 0.5
+      }
+    }
   },
   "latency_cpu_ms": {
-    "onnx_plus_logmel_p50": 2.29,
-    "onnx_plus_logmel_p95": 4.06,
-    "full_end_to_end_p50": 50.22,
-    "full_end_to_end_p95": 71.27
+    "onnx_plus_logmel_p50": 5.71,
+    "onnx_plus_logmel_p95": 6.45,
+    "full_end_to_end_p50": 137.12,
+    "full_end_to_end_p95": 147.54
   }
 }

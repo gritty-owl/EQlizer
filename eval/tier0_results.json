@@ -1,28 +1,58 @@
 {
-  "n_train": 5406,
-  "n_val": 1220,
-  "n_test": 1217,
-  "temperature": 0.7459,
-  "onnx_path": "D:\\EQlizer\\models\\tier0_egemaps_fp32.onnx",
+  "n_train_views": 29676,
+  "n_val": 2720,
+  "n_test": 2717,
+  "temperature": 0.6911,
+  "onnx_path": "C:\\Users\\YASH PANCHAL\\Documents\\EQlizer\\models\\tier0_egemaps_fp32.onnx",
   "baseline_egemaps_ridge": {
-    "arousal_ccc": 0.4996,
-    "valence_ccc": 0.3196,
-    "uar_5class": 0.4666
+    "arousal_ccc": 0.3915,
+    "valence_ccc": 0.3795,
+    "uar_5class": 0.455
   },
   "tier0_egemaps_mlp_grl": {
-    "arousal_ccc": 0.5804,
-    "valence_ccc": 0.4498,
-    "uar_5class": 0.4499,
+    "arousal_ccc": 0.533,
+    "valence_ccc": 0.508,
+    "accuracy_5class": 0.5381,
+    "ece": 0.0682,
+    "uar_5class": 0.4747,
+    "macro_f1": 0.4205,
+    "distressed_f1": 0.3316,
     "uar_speaker_ci95": [
-      0.3908,
-      0.4969
+      0.3937,
+      0.5302
     ],
     "per_class_recall": {
-      "0": 0.4889,
-      "1": 0.2313,
-      "2": 0.6878,
-      "3": 0.3548,
-      "4": 0.4865
+      "0": 0.6078,
+      "1": 0.318,
+      "2": 0.6845,
+      "3": 0.4516,
+      "4": 0.3114
+    },
+    "by_corpus": {
+      "CREMA-D": {
+        "n": 1025,
+        "accuracy": 0.6459,
+        "uar": 0.4088,
+        "arousal_ccc": 0.5278,
+        "valence_ccc": 0.3868,
+        "distressed_recall": 0.2405
+      },
+      "IITKGP-SEHSC": {
+        "n": 1500,
+        "accuracy": 0.4787,
+        "uar": 0.4229,
+        "arousal_ccc": 0.5009,
+        "valence_ccc": 0.2668,
+        "distressed_recall": 0.3267
+      },
+      "RAVDESS": {
+        "n": 192,
+        "accuracy": 0.4271,
+        "uar": 0.4635,
+        "arousal_ccc": 0.7012,
+        "valence_ccc": 0.5556,
+        "distressed_recall": 0.3438
+      }
     }
   }
 }

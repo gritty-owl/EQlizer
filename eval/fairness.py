@@ -5,25 +5,31 @@ gender, age_band, and corpus/language with speaker-cluster bootstrap 95% CIs and
 """
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 from pathlib import Path
 
 import numpy as np
 
+from eval.call_sim import load_predictor
 from eval.metrics import (
     concordance_correlation_coefficient,
     speaker_bootstrap_ci,
     unweighted_average_recall,
 )
 from runtime.audio_dsp import SR_8K, prepare_2_5s_window
-from runtime.model_onnx import OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from train.run_tier0_pipeline import _degrade_8k, _load_wav_8k
 
 
-def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> dict:
+def run_fairness_audit(
+    manifest_csv: Path,
+    models_dir: Path,
+    out_json: Path,
+    model_type: str = "dual_branch",
+) -> dict:
     with manifest_csv.open("r", encoding="utf-8") as f:
         all_rows = list(csv.DictReader(f))
     te_idx = [i for i, r in enumerate(all_rows) if r["split"] == "test"]
@@ -31,10 +37,10 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
 
     priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    pred = OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
+    pred = load_predictor(models_dir, model_type=model_type, n_threads=2)
 
     cache_file = manifest_csv.parent / "features_cache_8k.npz"
-    cached_X = np.load(cache_file)["X_raw"] if cache_file.exists() else None
+    cached_X = np.load(cache_file)["X_raw"] if (model_type == "tier0" and cache_file.exists()) else None
     ext = None if (cached_X is not None and len(cached_X) == len(all_rows)) else OpenSmileEGemapsExtractor(sample_rate=SR_8K)
     rng = np.random.default_rng(999)
     dummy_w8 = np.zeros(20_000, dtype=np.float32)
@@ -90,7 +96,7 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
             "distress_recall": round(d_rec, 4),
         }
 
-    report: dict[str, dict] = {}
+    report: dict[str, dict] = {"model_type": model_type}
     for group_name, arr in [("gender", np.array(genders)), ("age_band", np.array(ages)), ("corpus", np.array(corpora))]:
         sub: dict[str, dict] = {}
         uars = []
@@ -109,9 +115,14 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run demographic fairness audit.")
+    parser.add_argument("--model", choices=("dual_branch", "tier0"), default="dual_branch")
+    args = parser.parse_args()
+
     root = Path(__file__).resolve().parents[1]
     run_fairness_audit(
         root / "data" / "processed" / "manifest_frozen.csv",
         root / "models",
         root / "eval" / "fairness_results.json",
+        model_type=args.model,
     )

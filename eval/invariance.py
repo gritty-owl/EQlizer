@@ -10,6 +10,7 @@ Proves EQlizer relies on speech acoustics rather than leaked lexical content via
 """
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 from pathlib import Path
@@ -18,9 +19,9 @@ import numpy as np
 from scipy.stats import pearsonr
 from sklearn.linear_model import LogisticRegression
 
+from eval.call_sim import load_predictor
 from eval.metrics import unweighted_average_recall
 from runtime.audio_dsp import SR_8K, prepare_2_5s_window
-from runtime.model_onnx import OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from train.run_tier0_pipeline import _degrade_8k, _load_wav_8k
@@ -31,6 +32,7 @@ def run_invariance_suite(
     models_dir: Path,
     out_json: Path,
     max_test_clips: int = 192,
+    model_type: str = "dual_branch",
 ) -> dict:
     with manifest_csv.open("r", encoding="utf-8") as f:
         all_rows = list(csv.DictReader(f))
@@ -42,7 +44,7 @@ def run_invariance_suite(
 
     priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    pred = OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
+    pred = load_predictor(models_dir, model_type=model_type, n_threads=2)
     ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
     rng = np.random.default_rng(777)
 
@@ -109,10 +111,12 @@ def run_invariance_suite(
         probe_acc = chance_sent
 
     results = {
+        "model_type": model_type,
         "n_test_matched_clips": len(te_rows),
         "n_unique_sentences": n_unique_sents,
         "matched_text_ablation": {
             "text_only_baseline_uar": round(text_uar, 4),
+            "eqlizer_uar": round(eq_uar, 4),
             "eqlizer_tier0_uar": round(eq_uar, 4),
             "uar_gain_over_text": round(eq_uar - text_uar, 4),
         },
@@ -132,9 +136,14 @@ def run_invariance_suite(
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run content-invariance ablation suite.")
+    parser.add_argument("--model", choices=("dual_branch", "tier0"), default="dual_branch")
+    args = parser.parse_args()
+
     root = Path(__file__).resolve().parents[1]
     run_invariance_suite(
         root / "data" / "processed" / "manifest_frozen.csv",
         root / "models",
         root / "eval" / "invariance_results.json",
+        model_type=args.model,
     )

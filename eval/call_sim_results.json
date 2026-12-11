@@ -1,11 +1,29 @@
 {
+  "model_type": "dual_branch",
   "split": "test",
-  "tau_distress": 0.45,
-  "n_distress_calls": 12,
-  "n_non_distress_calls": 12,
-  "call_level_distress_recall": 0.5,
-  "call_level_false_handoff_rate": 0.3333,
-  "median_time_to_latch_sec": 1.35,
-  "uncertainty_abstention_rate": 0.2225,
+  "tau_distress": 0.4,
+  "gate_config": {
+    "tau_distress": 0.4,
+    "tau_hi": 0.65,
+    "k_hits": 5,
+    "n_window": 7,
+    "quad_min_p_distress": 0.45,
+    "quad_streak_req": 3,
+    "hi_streak_req": 2,
+    "max_norm_entropy": 0.9,
+    "max_abstain_streak": 8,
+    "ema_alpha": 0.45
+  },
+  "n_distress_calls": 24,
+  "n_non_distress_calls": 24,
+  "call_level_distress_recall": 0.2917,
+  "call_level_false_handoff_rate": 0.0,
+  "median_time_to_latch_sec": 6.45,
+  "uncertainty_abstention_rate": 0.1817,
+  "persistent_uncertainty_calls": 0,
+  "persistent_uncertainty_calls_by_class": {
+    "non_distress": 0,
+    "distress": 0
+  },
   "note": "Synthetic crossfaded RAVDESS/CREMA-D calls; uncut multi-turn Indian call FAR reported separately."
 }

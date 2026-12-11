@@ -257,6 +257,92 @@ def build_cremad_records(cremad_root: str | Path) -> list[ClipRecord]:
     return records
 
 
+IITKGP_EMOTION_MAP: dict[str, tuple[str, float]] = {
+    "neutral": ("neutral", 50.0),
+    "anger": ("angry", 70.0),
+    "disgust": ("disgust", 70.0),
+    "fear": ("fearful", 55.0),
+    "sadness": ("sad", 70.0),
+}
+
+# Verified from IITKGP-SEHSC Speaker Info.txt (speakers 5+8 val, 9+10 test: 1F+1M each)
+IITKGP_SPEAKER_META: dict[str, tuple[str, str, str]] = {
+    "1": ("unknown", "unknown", "train"),
+    "2": ("female", "18-30", "train"),
+    "3": ("male", "31-50", "train"),
+    "4": ("female", "18-30", "train"),
+    "5": ("female", "18-30", "val"),
+    "6": ("male", "18-30", "train"),
+    "7": ("male", "31-50", "train"),
+    "8": ("male", "18-30", "val"),
+    "9": ("female", "18-30", "test"),
+    "10": ("male", "18-30", "test"),
+}
+
+
+def build_iitkgp_records(iitkgp_root: str | Path) -> list[ClipRecord]:
+    """Parse IITKGP-SEHSC Hindi corpus with gender-balanced speaker-independent splits.
+
+    Directory/filename layout: .../<speaker>/<session>/<emotion>/<spk>.<sess>.<emo>-<01..15>.wav
+    """
+    root = Path(iitkgp_root)
+    if not root.exists():
+        return []
+    wavs = sorted(root.rglob("*.wav"))
+    records: list[ClipRecord] = []
+    seen_ids: set[str] = set()
+
+    for wav in wavs:
+        parts = wav.parts
+        if len(parts) < 4:
+            continue
+        spk_id = parts[-4]
+        emo_dir = parts[-2].lower()
+        if spk_id not in IITKGP_SPEAKER_META or emo_dir not in IITKGP_EMOTION_MAP:
+            continue
+
+        raw_emo, intensity = IITKGP_EMOTION_MAP[emo_dir]
+        state = _map_to_5state(raw_emo, intensity)
+        if state is None:
+            continue
+
+        stem = wav.stem
+        if stem in seen_ids:
+            continue
+        seen_ids.add(stem)
+
+        sent_str = stem.split("-")[-1] if "-" in stem else ""
+        try:
+            sent_id = int(sent_str) - 1  # 0..14
+        except ValueError:
+            sent_id = -1
+        is_fixed = 1 if 0 <= sent_id < 15 else 0
+
+        gender, age_band, split = IITKGP_SPEAKER_META[spk_id]
+        a_proxy, v_proxy = _scale_circumplex(raw_emo, intensity)
+
+        records.append(
+            ClipRecord(
+                clip_id=f"IITKGP_{stem}",
+                corpus="IITKGP-SEHSC",
+                wav_path=str(wav.resolve()),
+                speaker_id=f"KGP_{int(spk_id):02d}",
+                gender=gender,
+                age_band=age_band,
+                split=split,
+                raw_emotion=raw_emo,
+                intensity_0_100=intensity,
+                state_label=state,
+                state_idx=STATE_TO_IDX[state],
+                arousal_proxy=a_proxy,
+                valence_proxy=v_proxy,
+                sentence_id=sent_id,
+                is_fixed_sentence=is_fixed,
+            )
+        )
+    return records
+
+
 def verify_speaker_independence(records: list[ClipRecord]) -> None:
     """Hard assertion guaranteeing ZERO speaker overlap across train/val/test."""
     by_split: dict[str, set[str]] = {"train": set(), "val": set(), "test": set()}
@@ -283,7 +369,8 @@ if __name__ == "__main__":
     root_dir = Path(__file__).resolve().parents[1]
     recs = build_ravdess_records(root_dir / "data" / "raw" / "ravdess")
     crema_recs = build_cremad_records(root_dir / "data" / "raw" / "cremad")
-    all_recs = recs + crema_recs
+    kgp_recs = build_iitkgp_records(root_dir / "data" / "raw" / "iitkgp_sehsc")
+    all_recs = recs + crema_recs + kgp_recs
     verify_speaker_independence(all_recs)
     out_path = root_dir / "data" / "processed" / "manifest_frozen.csv"
     write_manifest_csv(all_recs, out_path)
