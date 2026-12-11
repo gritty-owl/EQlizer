@@ -18,7 +18,7 @@ from eval.call_sim import crossfade_concat, simulate_calls_and_eval
 from eval.metrics import compute_bfsi_roi_economics
 from runtime.audio_dsp import SR_8K
 from runtime.audit_store import DPDPAuditStore
-from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
+from runtime.model_onnx import OnnxEnsemblePredictor
 from runtime.normaliser import NormaliserPriors
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.policy_engine import GateConfig, SafetyGate
@@ -38,12 +38,7 @@ def _collect_val_traces(manifest_csv: Path, models_dir: Path, n_calls_per_class:
     speakers = sorted(s for s, d in by_spk.items() if d["non_distress"] and d["distress"])
     priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    dual_path = models_dir / "dual_branch_fp32.onnx"
-    pred = (
-        OnnxDualBranchPredictor(dual_path, n_threads=2)
-        if dual_path.exists()
-        else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
-    )
+    pred = OnnxEnsemblePredictor.from_models_dir(models_dir, n_threads=2)
     ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
     rng = np.random.default_rng(101)
     fade_ms = 150.0
@@ -94,12 +89,11 @@ def run_operating_point_sweep(root: Path) -> dict:
     candidates = [
         (tau, tau_hi, k, n, q_min)
         for tau in (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55)
-        for tau_hi in (0.45, 0.55, 0.70, 0.85)
+        for tau_hi in (0.70, 0.85)
         for (k, n) in ((2, 4), (3, 5), (4, 6), (5, 7))
         for q_min in sorted({round(tau, 2), round(max(tau, 0.30), 2)})
     ]
     sweep_rows = []
-    best_cfg, best_net_val = None, -1e18
 
     for tau, tau_hi, k, n, q_min in candidates:
         tp, fp, prem_fp = 0, 0, 0
@@ -146,13 +140,24 @@ def run_operating_point_sweep(root: Path) -> dict:
             "val_net_value_inr_per_10k": net_val,
         }
         sweep_rows.append(entry)
-        if net_val > best_net_val or (
-            abs(net_val - best_net_val) < 1e-6 and rec > (best_cfg or {}).get("val_recall", -1.0)
-        ):
-            best_net_val = net_val
-            best_cfg = entry
 
-    assert best_cfg is not None
+    # Stability guard: prefer val_far <= 0.05 (fallback <= 0.0833 if empty) and conservative tie-break
+    eligible = [r for r in sweep_rows if r["val_far"] <= 0.0501]
+    if not eligible:
+        eligible = [r for r in sweep_rows if r["val_far"] <= 0.0834]
+    if not eligible:
+        eligible = sweep_rows
+
+    def _sel_key(r: dict) -> tuple:
+        return (
+            float(r["val_net_value_inr_per_10k"]),
+            -float(r["val_far"]),
+            -float(r["val_premature_fp_rate"]),
+            float(r["tau_hi"]),
+            int(r["k"]),
+        )
+
+    best_cfg = max(eligible, key=_sel_key)
     test_res = simulate_calls_and_eval(
         manifest,
         models,
@@ -177,11 +182,19 @@ def run_operating_point_sweep(root: Path) -> dict:
     )
     test_res["held_out_bfsi_roi_10k"] = test_roi
 
-    top5 = sorted(sweep_rows, key=lambda r: (-r["val_net_value_inr_per_10k"], -r["val_recall"], r["val_far"]))[:5]
+    top5 = sorted(eligible, key=_sel_key, reverse=True)[:5]
     out = {
         "val_sweep_top5": top5,
         "selected_val_operating_point": best_cfg,
         "held_out_test_result": test_res,
+        "test_summary": {
+            "test_rec": test_res["call_level_distress_recall"],
+            "test_far": test_res["call_level_false_handoff_rate"],
+            "test_prem": test_res["premature_pre_onset_latch_rate"],
+            "test_abs": test_res["uncertainty_abstention_rate"],
+            "test_prec": test_roi["alert_precision_pct"],
+            "test_roi": test_roi["net_value_inr"],
+        },
     }
     (root / "eval" / "operating_point_sweep.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(json.dumps(out, indent=2))

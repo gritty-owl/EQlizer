@@ -1,5 +1,5 @@
 {
-  "model_used": "dual_branch_fp32.onnx",
+  "model_used": "ensemble_v3.3 (dual_branch + tier0)",
   "gender": {
     "subgroups": {
       "female": {
@@ -8,15 +8,15 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.4828,
+        "uar": 0.5409,
         "uar_ci95": [
-          0.393,
-          0.5907
+          0.4103,
+          0.6342
         ],
-        "arousal_ccc": 0.6236,
-        "valence_ccc": 0.3515,
-        "distress_recall_at_0_50": 0.2016,
-        "binary_distress_pr_auc": 0.5035
+        "arousal_ccc": 0.6069,
+        "valence_ccc": 0.3803,
+        "distress_recall_at_0_50": 0.1783,
+        "binary_distress_pr_auc": 0.5414
       },
       "male": {
         "n_clips": 1053,
@@ -24,19 +24,19 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.4341,
+        "uar": 0.5005,
         "uar_ci95": [
-          0.3975,
-          0.4676
+          0.4069,
+          0.5839
         ],
-        "arousal_ccc": 0.5137,
-        "valence_ccc": 0.3744,
-        "distress_recall_at_0_50": 0.0392,
-        "binary_distress_pr_auc": 0.3442
+        "arousal_ccc": 0.5284,
+        "valence_ccc": 0.3858,
+        "distress_recall_at_0_50": 0.0294,
+        "binary_distress_pr_auc": 0.3401
       }
     },
-    "uar_delta_max": 0.0487,
-    "distress_recall_delta_max": 0.1624
+    "uar_delta_max": 0.0404,
+    "distress_recall_delta_max": 0.1489
   },
   "age_band": {
     "subgroups": {
@@ -46,15 +46,15 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.492,
+        "uar": 0.5694,
         "uar_ci95": [
-          0.4186,
-          0.5726
+          0.481,
+          0.6535
         ],
-        "arousal_ccc": 0.6152,
-        "valence_ccc": 0.5107,
-        "distress_recall_at_0_50": 0.2577,
-        "binary_distress_pr_auc": 0.4789
+        "arousal_ccc": 0.6378,
+        "valence_ccc": 0.5219,
+        "distress_recall_at_0_50": 0.1856,
+        "binary_distress_pr_auc": 0.4798
       },
       "31-50": {
         "n_clips": 371,
@@ -62,15 +62,15 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.4334,
+        "uar": 0.4908,
         "uar_ci95": [
-          0.3993,
-          0.4994
+          0.4183,
+          0.6265
         ],
-        "arousal_ccc": 0.6742,
-        "valence_ccc": 0.5167,
-        "distress_recall_at_0_50": 0.1,
-        "binary_distress_pr_auc": 0.1968
+        "arousal_ccc": 0.6764,
+        "valence_ccc": 0.5286,
+        "distress_recall_at_0_50": 0.0,
+        "binary_distress_pr_auc": 0.2212
       },
       "50+": {
         "n_clips": 78,
@@ -78,19 +78,19 @@
         "ci_valid": false,
         "low_speaker_sample_warning": true,
         "metric_type": "5class",
-        "uar": 0.3065,
+        "uar": 0.3152,
         "uar_ci95": [
           null,
           null
         ],
-        "arousal_ccc": 0.3575,
-        "valence_ccc": 0.4979,
-        "distress_recall_at_0_50": 0.25,
-        "binary_distress_pr_auc": 0.4404
+        "arousal_ccc": 0.3377,
+        "valence_ccc": 0.4213,
+        "distress_recall_at_0_50": 0.0,
+        "binary_distress_pr_auc": 0.6276
       }
     },
-    "uar_delta_max": 0.1855,
-    "distress_recall_delta_max": 0.1577
+    "uar_delta_max": 0.2542,
+    "distress_recall_delta_max": 0.1856
   },
   "corpus": {
     "subgroups": {
@@ -100,15 +100,15 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.4252,
+        "uar": 0.4477,
         "uar_ci95": [
-          0.393,
-          0.4559
+          0.405,
+          0.4906
         ],
-        "arousal_ccc": 0.5859,
-        "valence_ccc": 0.4578,
-        "distress_recall_at_0_50": 0.1899,
-        "binary_distress_pr_auc": 0.3576
+        "arousal_ccc": 0.6042,
+        "valence_ccc": 0.4674,
+        "distress_recall_at_0_50": 0.0759,
+        "binary_distress_pr_auc": 0.386
       },
       "IITKGP-SEHSC": {
         "n_clips": 720,
@@ -116,15 +116,15 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "4class_leakfree",
-        "uar": 0.4427,
+        "uar": 0.4344,
         "uar_ci95": [
-          0.3708,
-          0.4938
+          0.4021,
+          0.4667
         ],
-        "arousal_ccc": 0.4876,
-        "valence_ccc": 0.1374,
-        "distress_recall_at_0_50": 0.025,
-        "binary_distress_pr_auc": 0.3685
+        "arousal_ccc": 0.4547,
+        "valence_ccc": 0.1514,
+        "distress_recall_at_0_50": 0.0667,
+        "binary_distress_pr_auc": 0.4573
       },
       "RAVDESS": {
         "n_clips": 192,
@@ -132,19 +132,19 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.5938,
+        "uar": 0.6438,
         "uar_ci95": [
-          0.499,
-          0.7094
+          0.5834,
+          0.7156
         ],
-        "arousal_ccc": 0.7281,
-        "valence_ccc": 0.6804,
+        "arousal_ccc": 0.7472,
+        "valence_ccc": 0.69,
         "distress_recall_at_0_50": 0.375,
-        "binary_distress_pr_auc": 0.637
+        "binary_distress_pr_auc": 0.6055
       }
     },
-    "uar_delta_max": 0.1686,
-    "distress_recall_delta_max": 0.35
+    "uar_delta_max": 0.2094,
+    "distress_recall_delta_max": 0.3083
   },
   "public_en_gender": {
     "subgroups": {
@@ -154,15 +154,15 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.5125,
+        "uar": 0.5689,
         "uar_ci95": [
-          0.422,
-          0.6157
+          0.4283,
+          0.6676
         ],
-        "arousal_ccc": 0.6198,
-        "valence_ccc": 0.516,
-        "distress_recall_at_0_50": 0.3333,
-        "binary_distress_pr_auc": 0.5506
+        "arousal_ccc": 0.6224,
+        "valence_ccc": 0.5263,
+        "distress_recall_at_0_50": 0.2174,
+        "binary_distress_pr_auc": 0.5589
       },
       "male": {
         "n_clips": 693,
@@ -170,19 +170,19 @@
         "ci_valid": true,
         "low_speaker_sample_warning": false,
         "metric_type": "5class",
-        "uar": 0.4378,
+        "uar": 0.5141,
         "uar_ci95": [
-          0.3808,
-          0.4847
+          0.4045,
+          0.6164
         ],
-        "arousal_ccc": 0.6293,
-        "valence_ccc": 0.5243,
-        "distress_recall_at_0_50": 0.0952,
-        "binary_distress_pr_auc": 0.2641
+        "arousal_ccc": 0.666,
+        "valence_ccc": 0.5334,
+        "distress_recall_at_0_50": 0.0714,
+        "binary_distress_pr_auc": 0.2543
       }
     },
-    "uar_delta_max": 0.0747,
-    "distress_recall_delta_max": 0.2381
+    "uar_delta_max": 0.0548,
+    "distress_recall_delta_max": 0.146
   },
   "iitkgp_hindi_gender": {
     "subgroups": {
@@ -192,15 +192,15 @@
         "ci_valid": true,
         "low_speaker_sample_warning": true,
         "metric_type": "4class_leakfree",
-        "uar": 0.4437,
+        "uar": 0.4542,
         "uar_ci95": [
-          0.3458,
-          0.5417
+          0.3958,
+          0.5125
         ],
-        "arousal_ccc": 0.6173,
-        "valence_ccc": 0.0612,
-        "distress_recall_at_0_50": 0.05,
-        "binary_distress_pr_auc": 0.3587
+        "arousal_ccc": 0.5775,
+        "valence_ccc": 0.1099,
+        "distress_recall_at_0_50": 0.1333,
+        "binary_distress_pr_auc": 0.5104
       },
       "male": {
         "n_clips": 360,
@@ -208,18 +208,18 @@
         "ci_valid": true,
         "low_speaker_sample_warning": true,
         "metric_type": "4class_leakfree",
-        "uar": 0.4417,
+        "uar": 0.4146,
         "uar_ci95": [
-          0.4375,
-          0.4458
+          0.4083,
+          0.4208
         ],
-        "arousal_ccc": 0.3266,
-        "valence_ccc": 0.2013,
+        "arousal_ccc": 0.3003,
+        "valence_ccc": 0.1869,
         "distress_recall_at_0_50": 0.0,
-        "binary_distress_pr_auc": 0.4006
+        "binary_distress_pr_auc": 0.4335
       }
     },
-    "uar_delta_max": 0.002,
-    "distress_recall_delta_max": 0.05
+    "uar_delta_max": 0.0396,
+    "distress_recall_delta_max": 0.1333
   }
 }

@@ -1,11 +1,12 @@
 {
+  "cpu_model": "AMD Ryzen 7 7735HS with Radeon Graphics",
   "n_continuous_1hz_chunks": 295,
-  "p50_ms": 80.2,
-  "p95_ms": 95.05,
-  "max_ms": 138.24,
-  "total_wall_sec": 24.11,
-  "total_cpu_sec": 43.0,
-  "core_sec_per_call_sec": 0.1458,
-  "est_concurrent_calls_64core_at_70pct_util": 307,
+  "p50_ms": 83.92,
+  "p95_ms": 95.64,
+  "max_ms": 121.52,
+  "total_wall_sec": 24.91,
+  "total_cpu_sec": 44.89,
+  "core_sec_per_call_sec": 0.1522,
+  "est_concurrent_calls_64core_at_70pct_util": 294,
   "sla_500ms_pass": true
 }

@@ -50,9 +50,9 @@
     "binary_distress_pr_auc": 0.3685
   },
   "latency_cpu_ms": {
-    "full_end_to_end_p50": 61.66,
-    "full_end_to_end_p95": 91.43,
-    "full_end_to_end_max": 107.21,
-    "est_concurrent_calls_64core": 354
+    "full_end_to_end_p50": 83.92,
+    "full_end_to_end_p95": 95.64,
+    "full_end_to_end_max": 121.52,
+    "est_concurrent_calls_64core": 294
   }
 }

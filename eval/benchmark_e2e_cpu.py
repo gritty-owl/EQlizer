@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import json
+import platform
 import time
 from pathlib import Path
 
@@ -18,12 +19,30 @@ import numpy as np
 
 from runtime.audio_dsp import SR_8K
 from runtime.audit_store import DPDPAuditStore
-from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
+from runtime.model_onnx import OnnxEnsemblePredictor
 from runtime.normaliser import NormaliserPriors
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.schemas import ConsentFlags, GateContext
 from runtime.stream_engine import StreamingSession
 from train.run_tier0_pipeline import _load_wav_8k
+
+
+def _detect_cpu_model() -> str:
+    """Return human-readable CPU model string (Windows registry + platform fallback)."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        ) as key:
+            name, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    except Exception:
+        pass
+    proc = platform.processor().strip()
+    return proc if proc else "CPU"
 
 
 def run_300s_benchmark(root: Path) -> dict:
@@ -36,12 +55,7 @@ def run_300s_benchmark(root: Path) -> dict:
 
     priors_d = np.load(root / "models" / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    dual_path = root / "models" / "dual_branch_fp32.onnx"
-    pred = (
-        OnnxDualBranchPredictor(dual_path, n_threads=2)
-        if dual_path.exists()
-        else OnnxTier0Predictor(root / "models" / "tier0_egemaps_fp32.onnx", n_threads=2)
-    )
+    pred = OnnxEnsemblePredictor.from_models_dir(root / "models", n_threads=2)
     ext = OpenSmileEGemapsExtractor(SR_8K)
     store = DPDPAuditStore(":memory:")
 
@@ -67,6 +81,7 @@ def run_300s_benchmark(root: Path) -> dict:
     concurrent_64core = int((64.0 * 0.70) / max(core_sec_per_call_sec, 1e-4))  # 70% target CPU headroom
 
     report = {
+        "cpu_model": _detect_cpu_model(),
         "n_continuous_1hz_chunks": n_chunks,
         "p50_ms": round(float(np.percentile(wall_lats, 50)), 2),
         "p95_ms": round(float(np.percentile(wall_lats, 95)), 2),

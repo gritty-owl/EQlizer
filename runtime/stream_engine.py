@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -89,6 +90,7 @@ class StreamingSession:
         ema_alpha: float = 0.45,
         ui_hold_sec: float = 5.0,
         apply_dsp: bool = True,
+        models_dir: str | Path | None = None,
     ) -> None:
         self.ctx = ctx
         self.audit_store = audit_store
@@ -98,7 +100,14 @@ class StreamingSession:
         self._bp_filter = CausalTelephonyBandpass8k()
         self.apply_dsp = apply_dsp
         self.normaliser = PriorClampedNormaliser(priors=normaliser_priors)
-        self.predictor = predictor or StubAcousticPredictor()
+        if predictor is not None:
+            self.predictor = predictor
+        elif models_dir is not None:
+            from runtime.model_onnx import OnnxEnsemblePredictor
+
+            self.predictor = OnnxEnsemblePredictor.from_models_dir(models_dir, n_threads=2)
+        else:
+            self.predictor = StubAcousticPredictor()
         self.egemaps_extractor = egemaps_extractor
         active_lock = audit_store.get_active_lock(ctx.borrower_token)
         self.gate = SafetyGate(

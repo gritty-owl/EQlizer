@@ -21,7 +21,7 @@ from sklearn.linear_model import LogisticRegression
 
 from eval.metrics import unweighted_average_recall
 from runtime.audio_dsp import SR_8K, select_active_2_5s_window
-from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
+from runtime.model_onnx import OnnxEnsemblePredictor
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from train.run_tier0_pipeline import _degrade_8k, _load_wav_8k
@@ -220,12 +220,7 @@ def run_invariance_suite(
 
     priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    dual_path = models_dir / "dual_branch_fp32.onnx"
-    pred = (
-        OnnxDualBranchPredictor(dual_path, n_threads=2)
-        if dual_path.exists()
-        else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
-    )
+    pred = OnnxEnsemblePredictor.from_models_dir(models_dir, n_threads=2)
     ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
     rng = np.random.default_rng(777)
 
@@ -252,7 +247,8 @@ def run_invariance_suite(
         ar = out_r[0]
 
         y_true.append(int(r["state_idx"]))
-        y_pred_eq.append(int(np.argmax(pf)))
+        pred_cls = pred.predict_discrete_class(pf) if hasattr(pred, "predict_discrete_class") else int(np.argmax(pf))
+        y_pred_eq.append(pred_cls)
         sents_te.append(int(r["sentence_id"]))
         a_fwd.append(af)
         a_rev.append(ar)

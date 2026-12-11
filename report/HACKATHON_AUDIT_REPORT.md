@@ -1,6 +1,12 @@
-# EQlizer v3.1 — Senior Finance ML Architecture Review & Hackathon Judge Report
+# EQlizer v3.3 — Senior Finance ML Architecture Review & Hackathon Judge Report
 
-> **Scope:** Full technical, ML, CRM-staging, financial unit-economics, compliance, and demo audit of **EQlizer v3.1** across `runtime/`, `train/`, `data/`, `eval/`, `demo/`, `tests/`, and documentation, incorporating an **independent parallel Hackathon Judge evaluation** (FinTech VC · Principal Applied Scientist · Product/Risk Leader perspective).
+> **Historical Audit + v3.2/v3.3 Resolution Status:** Sections 1–6 below archive the original **v3.1** red-team audit (`6.4/10`, `55/55` pytest, `89/89` mutants, `108.3 / 130.5 ms` latency, `0.4624` UAR, `16.67%` test FAR, `+₹66,194` ROI) that motivated our **v3.2** engineering fixes (`ML-01..ML-09`, `CRM-01..CRM-10`) and **v3.3** ensemble upgrade.
+>
+> **Current Verified EQlizer v3.3 Status (`feat/v3.3-combined`):**
+> - **Resolved ML Architecture:** Zero-RMS `4/2/4` `IITKGP-SEHSC` splits (`ML-01`, `ML-02`), 3-ch Log-Mel+Deltas `SE-ResNet+BiGRU` + `Tier-0` GPU `WavLM L2..L6` distilled ensemble (`+0.18 ms` ONNX overhead), `val`-fitted [ensemble_calibration.json](../models/ensemble_calibration.json) (`temp_ens=0.7449`, `prior_alpha=0.65`, `w_dis=0.40`).
+> - **Reproduced v3.3 Metrics (`n=1,937`, 22 unseen speakers):** **Arousal/Valence CCC `0.6427 / 0.5355`**, **EN 5-class UAR `0.5463`** (`ECE = 0.0368`), **Matched-text UAR `0.4850`**, **Reversed-speech Arousal `r = 0.8649`** (`HI 0.9472` `G.711` / `0.9270` `AMR-NB`), **EN `0.8117` / HI AMR-NB `0.8115` Binary Distress AUROC (`0.5143` HI PR-AUC)**, **Call Recall `16.67% @ 0.00% FAR` (`+₹85,010 / 10k calls`, `0.00%` premature FP, `4.61%` abstention, `5.4s` median latch)**, **Gender UAR gap `0.0404` (`0.0396` HI `2M+2F`)**, **CPU latency `p50 = 83.9 ms / p95 = 95.6 ms`**, **`58/58` pytest**, and **`93/93` (100%) SafetyGate mutants killed**. *(Note: `eval/indian_eval_results.json` for `148`-clip `local_audio/` remains on v3.2 pending re-run on the host holding private `local_audio/` WAVs.)*
+
+> **Original Audit Scope (v3.1 Baseline):** Full technical, ML, CRM-staging, financial unit-economics, compliance, and demo audit of EQlizer v3.1...
 
 ---
 

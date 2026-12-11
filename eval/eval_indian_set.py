@@ -25,7 +25,7 @@ from runtime.audio_dsp import (
     g711_alaw_codec,
     select_active_2_5s_window,
 )
-from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
+from runtime.model_onnx import OnnxEnsemblePredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.policy_engine import SafetyGate
@@ -112,7 +112,7 @@ def run_indian_eval(root: Path) -> dict:
     priors_d = np.load(root / "models" / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
     t0_pred = OnnxTier0Predictor(root / "models" / "tier0_egemaps_fp32.onnx", n_threads=2)
-    db_pred = OnnxDualBranchPredictor(root / "models" / "dual_branch_fp32.onnx", n_threads=2)
+    db_pred = OnnxEnsemblePredictor.from_models_dir(root / "models", n_threads=2)
     ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
     use_amr = has_amrnb_encoder()
     rng = np.random.default_rng(2026)
@@ -169,8 +169,9 @@ def run_indian_eval(root: Path) -> dict:
             y_true.append(st_idx)
             y_bin.append(float(r["binary_distress_target"]))
             p_t0_cls.append(int(np.argmax(pr0)))
-            p_db_cls.append(int(np.argmax(pr1)))
-            p_db_probs.append(pr1)
+            adj_pr1 = db_pred.adjust_probs_for_discrete(pr1) if hasattr(db_pred, "adjust_probs_for_discrete") else pr1
+            p_db_cls.append(int(np.argmax(adj_pr1)))
+            p_db_probs.append(adj_pr1)
             p_db_bin.append(bd1)
             p_t0_bin.append(bd0)
             a_db_fwd.append(a1)
@@ -295,7 +296,7 @@ def run_indian_eval(root: Path) -> dict:
         cond_results[cond] = {
             "n_clips": len(rows),
             "n_speakers": int(len(np.unique(spk_a))),
-            "promoted_model": "dual_branch_fp32.onnx",
+            "promoted_model": "ensemble_v3.3 (dual_branch + tier0)" if isinstance(db_pred, OnnxEnsemblePredictor) else "dual_branch_fp32.onnx",
             "time_reversed_arousal_r": round(rev_r, 4),
             "abstention_rate": round(n_abstain / max(n_active, 1), 4),
             "local_audio_148_zero_shot": loc_sub,

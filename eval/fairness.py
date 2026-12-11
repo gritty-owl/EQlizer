@@ -20,7 +20,7 @@ from eval.metrics import (
     unweighted_average_recall,
 )
 from runtime.audio_dsp import SR_8K, select_active_2_5s_window
-from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
+from runtime.model_onnx import OnnxEnsemblePredictor
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from train.run_tier0_pipeline import _degrade_8k, _load_wav_8k
@@ -32,13 +32,9 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
 
     priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    dual_path = models_dir / "dual_branch_fp32.onnx"
-    use_db = dual_path.exists()
-    pred = (
-        OnnxDualBranchPredictor(dual_path, n_threads=2)
-        if use_db
-        else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
-    )
+    pred = OnnxEnsemblePredictor.from_models_dir(models_dir, n_threads=2)
+    is_ens = isinstance(pred, OnnxEnsemblePredictor)
+    use_db = is_ens or (models_dir / "dual_branch_fp32.onnx").exists()
 
     cache_file = manifest_csv.parent / "features_cache_8k.npz"
     cached_X = cached_M = None
@@ -72,7 +68,10 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
         if cache_aligned:
             f88 = cached_X[c_i]
             n93 = PriorClampedNormaliser(priors).transform(f88, is_voiced=True)
-            if use_db:
+            if is_ens:
+                mel = cached_M[c_i : c_i + 1] if pred.has_dual else None
+                a, v, probs, d_prob = pred.predict_from_features(n93, mel)
+            elif use_db:
                 eg = n93.reshape(1, 93)
                 mel = cached_M[c_i : c_i + 1]
                 outs = pred.sess.run(None, {"egemaps_93": eg, "logmel_8k": mel})
@@ -95,8 +94,9 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
         y_a.append(float(r["arousal_proxy"]))
         y_v.append(float(r["valence_proxy"]))
         y_bin.append(float(r.get("binary_distress_target", 1.0 if int(r["state_idx"]) == 4 else 0.0)))
-        p_cls.append(int(np.argmax(probs)))
-        p_probs.append(probs)
+        adj_probs = pred.adjust_probs_for_discrete(probs) if hasattr(pred, "adjust_probs_for_discrete") else probs
+        p_cls.append(int(np.argmax(adj_probs)))
+        p_probs.append(adj_probs)
         p_a.append(a)
         p_v.append(v)
         p_dis.append(d_prob)
@@ -189,7 +189,7 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
     hi_mask = corpora_a == "IITKGP-SEHSC"
 
     report: dict[str, dict] = {
-        "model_used": "dual_branch_fp32.onnx" if use_db else "tier0_egemaps_fp32.onnx",
+        "model_used": "ensemble_v3.3 (dual_branch + tier0)" if is_ens else ("dual_branch_fp32.onnx" if use_db else "tier0_egemaps_fp32.onnx"),
         "gender": _summarize_group(genders_a),
         "age_band": _summarize_group(ages_a, subset_mask=en_mask if np.any(en_mask) else None),
         "corpus": _summarize_group(corpora_a),

@@ -4,18 +4,18 @@
   "n_unique_sentences": 12,
   "matched_text_ablation": {
     "text_only_baseline_uar": 0.25,
-    "eqlizer_tier0_uar": 0.4595,
-    "uar_gain_over_text": 0.2095
+    "eqlizer_tier0_uar": 0.485,
+    "uar_gain_over_text": 0.235
   },
   "time_reversed_stability": {
-    "arousal_forward_vs_reversed_pearson_r": 0.6212
+    "arousal_forward_vs_reversed_pearson_r": 0.8649
   },
   "lexical_sentence_probe": {
     "chance_accuracy": 0.0833,
     "pre_grl_raw_egemaps93_accuracy": 0.5052,
-    "post_grl_probe_accuracy": 0.2135,
-    "ratio_to_chance": 2.562,
-    "relative_excess_leakage_reduction_pct": 69.14
+    "post_grl_probe_accuracy": 0.2031,
+    "ratio_to_chance": 2.438,
+    "relative_excess_leakage_reduction_pct": 71.6
   },
   "bottleneck_128d_grl_ablation": {
     "bottleneck_dim": 128,

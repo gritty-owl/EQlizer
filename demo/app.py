@@ -31,7 +31,7 @@ from eval.metrics import compute_bfsi_roi_economics
 from runtime.audio_dsp import SR_8K, apply_telephony_bandpass_8k, g711_alaw_codec, sanitize_headroom_8k
 from runtime.audit_store import DPDPAuditStore
 from runtime.dispatcher import ActionDispatcher
-from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
+from runtime.model_onnx import OnnxDualBranchPredictor, OnnxEnsemblePredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.policy_engine import GateConfig, SafetyGate
@@ -63,8 +63,11 @@ def _load_runtime_stack():
         d = np.load(priors_file)
         priors = NormaliserPriors(mu_pop=d["mu_pop"], sigma_pop=d["sigma_pop"])
 
+    if dual_file.exists() and tier0_file.exists():
+        pred = OnnxEnsemblePredictor.from_models_dir(models_dir, n_threads=2)
+        return pred, OpenSmileEGemapsExtractor(SR_8K), priors, "EQlizer v3.3 Ensemble (Dual-Branch v3 + Tier-0 v3 + Val-Calibrated)"
     if dual_file.exists():
-        return OnnxDualBranchPredictor(dual_file, n_threads=2), OpenSmileEGemapsExtractor(SR_8K), priors, "Dual-Branch v2 ONNX FP32 (eGeMAPS + 3-ch 8kHz Log-Mel SE-ResNet+BiGRU)"
+        return OnnxDualBranchPredictor(dual_file, n_threads=2), OpenSmileEGemapsExtractor(SR_8K), priors, "Dual-Branch v3 ONNX FP32 (eGeMAPS + 3-ch 8kHz Log-Mel SE-ResNet+BiGRU)"
     if tier0_file.exists():
         return OnnxTier0Predictor(tier0_file, n_threads=2), OpenSmileEGemapsExtractor(SR_8K), priors, "Tier-0 ONNX FP32 (eGeMAPS 93-d Residual Gated MLP + GRL)"
     return None, None, priors, "Stub Acoustic Predictor (No ONNX model found)"
@@ -118,6 +121,7 @@ def _load_operating_point() -> tuple[GateConfig, dict]:
             tau_hi=float(sel.get("tau_hi", 0.85)),
             k_hits=int(sel.get("k", 3)),
             n_window=int(sel.get("n", 5)),
+            quad_min_p_distress=float(sel.get("quad_min_p_distress", max(float(sel.get("tau", 0.55)), 0.30))),
         )
         return cfg, test_res
     return GateConfig(), {}
@@ -214,6 +218,11 @@ def _replay_cached_trace(
             valence=float(r["valence"]),
             probs=probs,
             latency_ms=0.0,
+            distress_prob=(
+                float(r["distress_prob"])
+                if "distress_prob" in r and r["distress_prob"] is not None
+                else None
+            ),
         )
         dec = gate.decide(obs, ctx)
         store.log_decision(ctx, dec, model_version="eqlizer-v3.1-cached", legal_hold=dec.account_locked_sqlite)
@@ -258,7 +267,7 @@ def main() -> None:
     st.title("EQlizer v3.1 — Voice-Only Affect & Fail-Closed Distress Guardrail")
     st.caption(
         f"Active Engine: **{model_label}** | Operating Point: `tau={gate_cfg.tau_distress}, "
-        f"tau_hi={gate_cfg.tau_hi}, k={gate_cfg.k_hits}/{gate_cfg.n_window}` | Zero-ASR Runtime (AST-Enforced)"
+        f"tau_hi={gate_cfg.tau_hi}, q_min={gate_cfg.quad_min_p_distress}, k={gate_cfg.k_hits}/{gate_cfg.n_window}` | Zero-ASR Runtime (AST-Enforced)"
     )
     if cli_cached:
         st.warning("Running in `--cached` emergency fallback mode — replaying `demo/cached_traces.json` with 0 CPU inference load.")

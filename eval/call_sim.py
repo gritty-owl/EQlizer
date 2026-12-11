@@ -19,7 +19,7 @@ import numpy as np
 
 from runtime.audio_dsp import SR_8K
 from runtime.audit_store import DPDPAuditStore
-from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
+from runtime.model_onnx import OnnxEnsemblePredictor
 from runtime.normaliser import NormaliserPriors
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.policy_engine import GateConfig
@@ -72,12 +72,7 @@ def simulate_calls_and_eval(
     speakers = sorted(s for s, d in by_spk.items() if d["non_distress"] and d["distress"])
     priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    dual_path = models_dir / "dual_branch_fp32.onnx"
-    pred = (
-        OnnxDualBranchPredictor(dual_path, n_threads=2)
-        if dual_path.exists()
-        else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
-    )
+    pred = OnnxEnsemblePredictor.from_models_dir(models_dir, n_threads=2)
     ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
     rng = np.random.default_rng(2026)
 

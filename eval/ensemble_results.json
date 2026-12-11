@@ -1,0 +1,34 @@
+{
+  "n_test_en": 1217,
+  "n_test_hi": 720,
+  "en_test": {
+    "arousal_ccc": 0.6427,
+    "valence_ccc": 0.5355,
+    "ece_5class": 0.0368,
+    "uar_5class_prior_adj": 0.5463,
+    "uar_speaker_ci95": [
+      0.4579,
+      0.6151
+    ],
+    "per_class_recall": {
+      "0": 0.7056,
+      "1": 0.3806,
+      "2": 0.8009,
+      "3": 0.4839,
+      "4": 0.3604
+    },
+    "binary_distress_auroc": 0.8117,
+    "binary_distress_pr_auc": 0.4452
+  },
+  "iitkgp_hi_test": {
+    "uar_4class_leakfree": 0.4344,
+    "per_class_recall_4class": {
+      "0": 0.2083,
+      "1": 0.7958,
+      "2": 0.0,
+      "3": 0.7333
+    },
+    "binary_distress_auroc": 0.7921,
+    "binary_distress_pr_auc": 0.4573
+  }
+}

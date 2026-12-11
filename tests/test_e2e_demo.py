@@ -111,11 +111,13 @@ def test_p2_cached_demo_replay_zero_cpu_and_latching() -> None:
     calm_key = next(k for k in data if k.startswith("calm_ptp_"))
     dis_key = next(k for k in data if k.startswith("distressed_ptp_"))
     gcfg_d = data[dis_key].get("gate_cfg", {})
+    tau_d = float(gcfg_d.get("tau_distress", 0.40))
     cfg = GateConfig(
-        tau_distress=float(gcfg_d.get("tau_distress", 0.40)),
+        tau_distress=tau_d,
         tau_hi=float(gcfg_d.get("tau_hi", 0.75)),
         k_hits=int(gcfg_d.get("k_hits", 4)),
         n_window=int(gcfg_d.get("n_window", 6)),
+        quad_min_p_distress=float(gcfg_d.get("quad_min_p_distress", max(tau_d, 0.30))),
     )
 
     store = DPDPAuditStore(":memory:")
