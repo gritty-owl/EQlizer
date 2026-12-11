@@ -18,7 +18,7 @@ import numpy as np
 
 from runtime.audio_dsp import SR_8K
 from runtime.audit_store import DPDPAuditStore
-from runtime.model_onnx import OnnxTier0Predictor
+from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.schemas import ConsentFlags, GateContext
@@ -36,7 +36,12 @@ def run_300s_benchmark(root: Path) -> dict:
 
     priors_d = np.load(root / "models" / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    pred = OnnxTier0Predictor(root / "models" / "tier0_egemaps_fp32.onnx", n_threads=2)
+    dual_path = root / "models" / "dual_branch_fp32.onnx"
+    pred = (
+        OnnxDualBranchPredictor(dual_path, n_threads=2)
+        if dual_path.exists()
+        else OnnxTier0Predictor(root / "models" / "tier0_egemaps_fp32.onnx", n_threads=2)
+    )
     ext = OpenSmileEGemapsExtractor(SR_8K)
     store = DPDPAuditStore(":memory:")
 
@@ -74,6 +79,16 @@ def run_300s_benchmark(root: Path) -> dict:
     }
     out_json = root / "eval" / "latency_report.json"
     out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    db_json = root / "eval" / "dual_branch_results.json"
+    if db_json.exists():
+        db_data = json.loads(db_json.read_text(encoding="utf-8"))
+        db_data["latency_cpu_ms"] = {
+            "full_end_to_end_p50": report["p50_ms"],
+            "full_end_to_end_p95": report["p95_ms"],
+            "full_end_to_end_max": report["max_ms"],
+            "est_concurrent_calls_64core": report["est_concurrent_calls_64core_at_70pct_util"],
+        }
+        db_json.write_text(json.dumps(db_data, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
     return report
 

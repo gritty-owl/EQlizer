@@ -17,7 +17,13 @@ ActionType = Literal[
     "NO_INFERENCE_HUMAN_QUEUE",
 ]
 
-QueueTier = Literal["NONE", "TIER1_URGENT_DISTRESS", "TIER2_LOW_SNR_QA"]
+QueueTier = Literal[
+    "NONE",
+    "TIER1_URGENT_DISTRESS",
+    "TIER1_SUPERVISOR_ESCALATION",
+    "TIER2_LOW_SNR_QA",
+    "TIER2_TECH_FALLBACK",
+]
 LoanType = Literal["general_recovery", "microfinance_loan"]
 
 STATE_NAMES: tuple[str, ...] = (
@@ -73,6 +79,7 @@ class WindowObservation:
     probs: tuple[float, float, float, float, float]
     latency_ms: float = 0.0
     mono_bleed_warning: bool = False
+    distress_prob: float | None = None
 
 
 @dataclass(frozen=True)

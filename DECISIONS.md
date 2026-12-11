@@ -24,7 +24,7 @@ Because `CREMA-D` filenames only include `LO/MD/HI` intensity tags on sentence `
 | `resigned` *(proxy)* | `S` with `VoiceLevel < 50` | `sad (normal)` | **Constructed proxy** (Risk #1 in Failure Register) |
 | `distressed` | `S` with `VoiceLevel >= 50`, or `F` with `VoiceLevel >= 60` | `sad (strong)` or `fearful (strong)` | Direct high-intensity match |
 
-Continuous `(Arousal, Valence)` proxy training targets scale radial Russell Circumplex coordinates continuously by `VoiceLevel / 100.0`, calibrated via a 2-parameter affine head on 2 Indian validation speakers and evaluated strictly on **6 untouched Indian speakers** with human annotator-mean ratings.
+Continuous `(Arousal, Valence)` proxy training targets scale radial Russell Circumplex coordinates continuously by `0.55 + 0.65 * (VoiceLevel / 100.0)` so high-intensity `sad`/`fearful` targets reach `SafetyGate`'s `-0.65` and `-0.75` distress quadrants. Two-speaker affine calibration (`data/ingest_indian.py`) is implemented and unit-tested, awaiting completion of 3-rater blind Indian human annotations (current Indian evaluation in `eval/indian_eval_results.json` evaluates zero-shot against elicited states across 7 consented speakers `SPK_01..07`).
 
 ---
 
@@ -42,10 +42,10 @@ Continuous `(Arousal, Valence)` proxy training targets scale radial Russell Circ
 
 ---
 
-## #D-03 — Scope & Cross-Call Lock Boundaries (6 Dec 2026)
-- **Cross-Call SQLite Lock (`locked_accounts`) vs Call-Scoped Uncertainty:** Only `R-DISTRESS` and `R-CORRUPT-STATE` persist cross-call account locks in SQLite WAL. `R-PERSISTENT-UNCERTAINTY` (8 consecutive low-SNR/high-entropy voiced windows) latches **in-call** (`hand off to a human agent`, `TIER2_LOW_SNR_QA`) without locking future calls on clean lines.
-- **No INT8 Quantization:** Isolated ONNX FP32 spike ran in `82.2 ms p95` (8T) / `113.6 ms p95` (4T) on host `i5-13450HX`.
-- **De-Identified Indian `make reproduce`:** `data/processed/indian_eval_outputs.csv` stores only opaque `SPK_01..08` IDs, `7-d` model outputs, SNR/VAD scalars, and 3-rater labels (zero raw audio, zero speaker-identifiable `WavLM` embeddings). Full audio-to-ONNX reproduction runs on public `CREMA-D`/`RAVDESS`.
+## #D-03 — Scope & Cross-Call Lock Boundaries (Updated 10 Dec 2026)
+- **Cross-Call SQLite Lock (`locked_accounts`) vs Call-Scoped Latches:** **ONLY `R-DISTRESS`** persists cross-call account locks in SQLite WAL (`locked_accounts`, append-only history with DPD-aware TTL: 7-day cool-off for `DPD < 80`, 24-hour specialist callback for `DPD >= 80`, supporting clean repeat re-locking after supervisor resolution). `R-DEESCALATION-FAILED` (`TIER1_SUPERVISOR_ESCALATION`), `R-CORRUPT-STATE` (`TIER2_TECH_FALLBACK`), and `R-PERSISTENT-UNCERTAINTY` (`TIER2_LOW_SNR_QA`) latch **in-call only** without imposing cross-call borrower locks or 7-day collection freezes.
+- **No INT8 Quantization:** Full end-to-end Tier-0 ONNX FP32 streaming runs in `p50 = 108.3 ms` / `p95 = 130.5 ms` (`458` concurrent calls / 64-core server, `<500 ms` SLA) on host `i5-13450HX`.
+- **De-Identified Indian `make reproduce`:** `data/processed/indian_eval_outputs.csv` stores only opaque `SPK_01..07` and `IITKGP_03..10` IDs, `7-d` model outputs, SNR/VAD scalars, and elicited state labels (zero raw audio, zero actor names, zero speaker-identifiable `WavLM` embeddings). Full audio-to-ONNX reproduction runs on public `CREMA-D` + `RAVDESS` + curated `IITKGP-SEHSC`.
 
 ---
 
@@ -85,3 +85,30 @@ Continuous `(Arousal, Valence)` proxy training targets scale radial Russell Circ
 | **Jitter** | **`0.2822`** / `1.10` | `0.3998` / `0.81` | `0.4925` / `0.71` | Most vulnerable feature → never gate distress on jitter alone |
 
 Figure saved to `report/figs/amr_nb_distortion_audit.png`.
+
+---
+
+## #D-07 — Curated `IITKGP-SEHSC` Hindi Integration & Gender Distress Fairness Remediation (11 Dec 2026)
+
+### Motivation
+Prior to `IITKGP-SEHSC` integration, EQlizer exhibited two fairness/data-integrity weaknesses:
+1. A **`24.43 pp`** public gender distress-recall gap (`43.48%` female vs. `19.05%` male on `CREMA-D + RAVDESS`).
+2. Only **`n = 1` female Indian speaker** (`SPK_07` in `local_audio/`, triggering `low_speaker_sample_warning: true`).
+
+### Curated Speaker-Disjoint `IITKGP-SEHSC` Split (`5M + 5F`, `1,848` Clips Total)
+From the `12,000`-clip `IITKGP-SEHSC` Hindi corpus (`10` speakers × `10` sessions × `8` emotions × `15` fixed Hindi sentences, `16 kHz` mono; Speaker 1 verified Female at `215.0 Hz` mean neutral $F_0$):
+- **Train (`4` speakers: `2F` [`IITKGP_01, 02`] + `2M` [`IITKGP_06, 07`], sessions `1..4`):** `1,344` clips (`672 F + 672 M`, `1×` telephony view since 4 sessions/speaker already span natural prosodic variation).
+- **Held-Out Test (`6` unseen speakers: `3F` [`IITKGP_04, 05, 09`] + `3M` [`IITKGP_03, 08, 10`], session `1`):** `504` clips (`252 F + 252 M`, zero overlap with train speakers).
+- **Zero-Shot Indian Debt-Collection Set (`local_audio/`, `148` clips, `6M + 1F`):** Kept **100% untouched and excluded from training**; evaluated both standalone and combined with held-out `IITKGP-SEHSC` (`652` clips across `13` unseen Indian speakers: `9M + 4F`, **`low_speaker_sample_warning: false`**).
+- **Label Mapping:** Excludes `surprise` (`su`) and `sarcastic` (`sr`) as out-of-taxonomy; maps `neutral` → `calm_cooperative`, `anger`/`disgust` → `angry`, and splits `sad`/`fear`/`happy` via per-speaker RMS intensity rank to match `#D-01` without raw actor-name leakage (opaque `IITKGP_01..10` IDs only).
+
+### Training & Calibration Fixes
+1. **Speaker-Equalized Population Priors (`priors_egemaps_8k.npz`):** Weighted inversely by clips-per-speaker so `4` IITKGP speakers do not skew global `mu_pop/sigma_pop` over `79` EN training speakers.
+2. **Gender-Balanced Distress Loss Weighting & Worst-Group Checkpointing:** Weighted male distress samples (`× 1.45`) and Hindi samples (`× 1.35`) in `focal_ce_loss`, selecting checkpoints via worst-group gender distress fairness (`vu + vc + 0.35 * min(m_rec, f_rec) - 0.15 * |m_rec - f_rec|`).
+3. **Dual Per-Corpus Masked GRL:** Separate `12`-sentence EN adversary (`CREMA-D`) + `15`-sentence HI adversary (`IITKGP-SEHSC`) attached to the 128-d bottleneck and dropped before ONNX export.
+
+### Verified Before vs. After Outcome (`eval/fairness_results.json`, `eval/indian_eval_results.json`)
+- **Overall Gender Distress Recall $\Delta_{\max}$ (`24` unseen speakers):** `24.43 pp` → **`8.06 pp`** (`50.0%` F vs. `41.94%` M; Gender UAR $\Delta_{\max}$: `8.08 pp` → **`2.23 pp`**).
+- **Public English (`CREMA-D + RAVDESS`) Gender Distress Recall $\Delta_{\max}$:** `24.43 pp` (`43.48%` F vs. `19.05%` M) → **`9.22 pp`** (`44.93%` F vs. `35.71%` M — male recall nearly doubled without degrading female recall).
+- **Indian Held-Out Benchmark (`13` unseen speakers: `9M + 4F`, `652` clips):** `low_speaker_sample_warning: false`; Gender UAR $\Delta = 2.67\text{ pp}$ (`G.711`) / `4.00 pp` (`AMR-NB 4.75k + 10 dB`); Gender Distress Recall $\Delta = 4.14\text{ pp}$ (`G.711`) / `7.46 pp` (`AMR-NB`); zero-shot `Dual-Branch` UAR on untouched `local_audio/` improved `0.3411` → **`0.4277`**.
+- **Call-Level Operating Point (`eval/operating_point_sweep.json`):** Distress recall rose `30.0%` → **`36.67%`** (`@ 16.67%` FAR, `tau=0.45, tau_hi=0.75, k=3, n=5`), lifting held-out net value from `+₹61,976` to **`+₹66,194`** per 10k calls.

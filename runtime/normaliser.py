@@ -92,3 +92,38 @@ class PriorClampedNormaliser:
         # Dual-stream concatenation: 88-d (bounded anat + global pathology) + 5-d (raw global anat) = 93-d
         z_global_anat = z_global[self._anat_idx]
         return np.concatenate([z_out, z_global_anat], axis=0).astype(np.float32)
+
+
+def transform_speaker_corpus(
+    X_raw: np.ndarray,
+    speaker_ids: np.ndarray,
+    priors: NormaliserPriors,
+    simulate_call_resets: bool = True,
+    reset_prob: float = 0.20,
+    seed: int = 42,
+) -> np.ndarray:
+    """Transform offline clip features using causal speaker-grouped adaptation for train/serve parity.
+
+    Running `PriorClampedNormaliser(priors).transform(x)` fresh on every single training clip fixes
+    `_voiced_steps = 1` (`w_shrink = 0.2`), making `z_bounded_anat = 0.992 * z_global_anat` (99.99%
+    collinear) so the MLP never sees multi-window speaker-adapted EWMA offsets that occur at t >= 5 s
+    in live streaming. Grouping causally by speaker (with periodic random call-start resets during
+    training) exposes the model to both cold-start (t = 1 s) and warmed-up (t = 5..60 s) trajectories.
+    """
+    X = np.asarray(X_raw, dtype=np.float32)
+    spks = np.asarray(speaker_ids)
+    out = np.zeros((len(X), len(priors.mu_pop) + len(priors.anatomical_indices)), dtype=np.float32)
+    rng = np.random.default_rng(seed)
+
+    for spk in np.unique(spks):
+        idxs = np.flatnonzero(spks == spk)
+        if simulate_call_resets:
+            order = idxs[rng.permutation(len(idxs))]
+        else:
+            order = idxs
+        norm = PriorClampedNormaliser(priors)
+        for pos, row_i in enumerate(order):
+            if simulate_call_resets and pos > 0 and rng.random() < reset_prob:
+                norm = PriorClampedNormaliser(priors)
+            out[row_i] = norm.transform(X[row_i], is_voiced=True)
+    return out

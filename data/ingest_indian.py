@@ -23,8 +23,13 @@ from eval.metrics import (
     speaker_bootstrap_ci,
     unweighted_average_recall,
 )
-from runtime.audio_dsp import SR_8K, prepare_2_5s_window
-from runtime.model_onnx import OnnxTier0Predictor
+from runtime.audio_dsp import (
+    SR_8K,
+    apply_telephony_bandpass_8k,
+    g711_alaw_codec,
+    select_active_2_5s_window,
+)
+from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.schemas import STATE_NAMES
@@ -61,17 +66,20 @@ def ingest_and_evaluate_indian(
     if not clips:
         raise RuntimeError("No overlapping clips between metadata CSV and rater CSVs.")
 
-    # Compute Krippendorff's alpha across raters
-    n_raters = len(rater_csvs)
+    # Compute Krippendorff's alpha across distinct rater_ids (never substring-matching CSV filenames!)
+    unique_rater_ids = sorted(
+        {str(r["rater_id"]).strip() for cname in clips for r in by_clip[cname] if r.get("rater_id")}
+    )
+    n_raters = max(len(unique_rater_ids), len(rater_csvs), 1)
+    rater_id_to_idx = {rid: idx for idx, rid in enumerate(unique_rater_ids)}
     a_mat = np.full((n_raters, len(clips)), np.nan)
     v_mat = np.full((n_raters, len(clips)), np.nan)
     s_mat = np.full((n_raters, len(clips)), np.nan)
-    rater_idx = {p.stem: i for i, p in enumerate(rater_csvs)}
 
     for j, cname in enumerate(clips):
-        for r in by_clip[cname]:
-            # Match by rater_id suffix or order
-            ri = min(len(rater_csvs) - 1, next((i for i, p in enumerate(rater_csvs) if r["rater_id"] in p.stem), 0))
+        for fallback_i, r in enumerate(by_clip[cname]):
+            rid = str(r.get("rater_id", "")).strip()
+            ri = rater_id_to_idx.get(rid, min(fallback_i, n_raters - 1))
             a_mat[ri, j] = float(r["arousal"])
             v_mat[ri, j] = float(r["valence"])
             s_mat[ri, j] = float(r["state_idx"])
@@ -82,7 +90,12 @@ def ingest_and_evaluate_indian(
 
     priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    pred = OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
+    dual_path = models_dir / "dual_branch_fp32.onnx"
+    pred = (
+        OnnxDualBranchPredictor(dual_path, n_threads=2)
+        if dual_path.exists()
+        else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
+    )
     ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
 
     rows_out: list[dict] = []
@@ -94,10 +107,13 @@ def ingest_and_evaluate_indian(
         maj_state = Counter(int(r["state_idx"]) for r in ratings).most_common(1)[0][0]
 
         x8 = _load_wav_8k(m["wav_path"])
-        w8, w16 = prepare_2_5s_window(x8)
+        # Match narrowband telephony bandpass + G.711 companding used to fit priors_egemaps_8k.npz
+        x8_tel = g711_alaw_codec(apply_telephony_bandpass_8k(x8))
+        w8, w16 = select_active_2_5s_window(x8_tel)
         f88 = np.nan_to_num(ext.extract(w8), nan=0.0)
         n93 = PriorClampedNormaliser(priors).transform(f88, is_voiced=True)
-        pa, pv, probs = pred.predict(w8, w16, n93)
+        pred_out = pred.predict(w8, w16, n93)
+        pa, pv, probs = pred_out[0], pred_out[1], pred_out[2]
 
         rows_out.append(
             {

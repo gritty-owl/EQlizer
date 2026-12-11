@@ -71,6 +71,22 @@ def test_consent_and_loan_type_calling_windows() -> None:
     dec_mfi = gate.decide(_obs(), _ctx(loan_type="microfinance_loan", ist_hour=8.5))
     assert dec_mfi.action == "BLOCK_OUTSIDE_CALLING_WINDOW"
     assert dec_mfi.reason_codes == ("R-HOURS",)
+    assert dec_mfi.queue_tier == "NONE"
+    assert dec_mfi.crm_staged_action is None
+
+    # Post-latch consent withdrawal & outside-hours preserve latched urgency tier & CRM action
+    g_latched = SafetyGate(account_locked=True, prior_lock_reason="R-DISTRESS")
+    d_c_lat = g_latched.decide(_obs(), _ctx(dpd_bucket=45, consent=ConsentFlags(affect_analysis=False)))
+    assert d_c_lat.action == "NO_INFERENCE_HUMAN_QUEUE"
+    assert d_c_lat.latched_in_call is True
+    assert d_c_lat.queue_tier == "TIER1_URGENT_DISTRESS"
+    assert "7D_COOLING_OFF" in (d_c_lat.crm_staged_action or "")
+
+    d_h_lat = g_latched.decide(_obs(), _ctx(dpd_bucket=88, ist_hour=22.0))
+    assert d_h_lat.action == "BLOCK_OUTSIDE_CALLING_WINDOW"
+    assert d_h_lat.latched_in_call is True
+    assert d_h_lat.queue_tier == "TIER1_URGENT_DISTRESS"
+    assert "24H_SENIOR_SPECIALIST_CALLBACK" in (d_h_lat.crm_staged_action or "")
 
 
 def test_exact_boundaries_voiced_snr_thresholds() -> None:
@@ -142,20 +158,32 @@ def test_corrupt_inputs_fail_closed_and_persist_lock(bad_kwargs: dict) -> None:
     assert dec.action == "hand off to a human agent"
     assert dec.reason_codes == ("R-CORRUPT-STATE",)
     assert dec.latched_in_call is True
-    assert dec.account_locked_sqlite is True
-    assert dec.queue_tier == "TIER1_URGENT_DISTRESS"
+    assert dec.account_locked_sqlite is False
+    assert dec.queue_tier == "TIER2_TECH_FALLBACK"
+    assert "TECH_FALLBACK" in (dec.crm_staged_action or "")
 
 
 def test_distress_triggers_and_sobbing_at_low_snr() -> None:
-    # 1. Breathy sobbing at snr=2.0 dB MUST still latch R-DISTRESS (never abstain!)
+    # 1. Breathy sobbing at snr=2.0 dB MUST emit cautious pre-latch candidate (never R-NORMAL!) then latch R-DISTRESS
     g_sob = SafetyGate()
     d1 = g_sob.decide(_obs(snr_db=2.0, arousal=0.5, valence=-0.7, probs=(0.02, 0.03, 0.02, 0.03, 0.90)), _ctx())
     assert d1.latched_in_call is False  # single-frame spike does not latch alone
+    assert d1.action == "slow down and empathise"
+    assert d1.reason_codes == ("R-DISTRESS-CANDIDATE",)
     d2 = g_sob.decide(_obs(snr_db=2.0, arousal=0.5, valence=-0.7, probs=(0.02, 0.03, 0.02, 0.03, 0.90)), _ctx())
     assert d2.action == "hand off to a human agent"
     assert d2.reason_codes == ("R-DISTRESS",)
     assert d2.account_locked_sqlite is True
     assert d2.queue_tier == "TIER1_URGENT_DISTRESS"
+
+    # Low-SNR abstention resets _hi_streak & _quad_streak so non-consecutive spikes across noise don't falsely latch
+    g_gap = SafetyGate()
+    g_gap.decide(_obs(snr_db=15.0, arousal=0.5, valence=-0.7, probs=(0.02, 0.03, 0.02, 0.03, 0.90)), _ctx())
+    d_unc = g_gap.decide(_obs(snr_db=2.0, probs=(0.70, 0.10, 0.10, 0.05, 0.05)), _ctx())
+    assert d_unc.reason_codes == ("R-UNCERTAIN-AUDIO",)
+    d_after_gap = g_gap.decide(_obs(snr_db=15.0, arousal=0.5, valence=-0.7, probs=(0.02, 0.03, 0.02, 0.03, 0.90)), _ctx())
+    assert d_after_gap.latched_in_call is False
+    assert d_after_gap.reason_codes == ("R-DISTRESS-CANDIDATE",)
 
     # 2. 3-of-5 hysteresis (p_distressed == 0.55)
     g_k = SafetyGate()
@@ -208,20 +236,31 @@ def test_persistent_uncertainty_is_call_scoped_not_account_locked() -> None:
 
 
 def test_dpd_aware_crm_staging_and_cross_call_sqlite_lock() -> None:
-    # Pre-locked account from SQLite starts latched on Frame 0 (even on silence)
-    g_locked = SafetyGate(account_locked=True)
+    # Pre-locked account from SQLite starts latched on Frame 0 (even on silence) and preserves prior reason
+    g_locked = SafetyGate(account_locked=True, prior_lock_reason="R-DISTRESS")
     d_dpd45 = g_locked.decide(_obs(voiced_ratio=0.0), _ctx(dpd_bucket=45))
     assert d_dpd45.action == "hand off to a human agent"
-    assert d_dpd45.reason_codes == ("R-ACCOUNT-LOCK",)
+    assert d_dpd45.reason_codes == ("R-ACCOUNT-LOCK", "R-DISTRESS")
     assert "7D_COOLING_OFF" in (d_dpd45.crm_staged_action or "")
 
-    # DPD >= 80 never stages a blind 7-day freeze (NPA-cliff protection)
+    # DPD 80..90 (SMA-2 cliff) never stages a blind 7-day freeze
     d_dpd80 = g_locked.decide(_obs(voiced_ratio=0.0), _ctx(dpd_bucket=80))
     assert "24H_SENIOR_SPECIALIST_CALLBACK" in (d_dpd80.crm_staged_action or "")
+    d_dpd90 = g_locked.decide(_obs(voiced_ratio=0.0), _ctx(dpd_bucket=90))
+    assert "24H_SENIOR_SPECIALIST_CALLBACK" in (d_dpd90.crm_staged_action or "")
+
+    # DPD > 90 (already NPA under RBI IRACP) routes to post-NPA specialist review
+    d_dpd91 = g_locked.decide(_obs(voiced_ratio=0.0), _ctx(dpd_bucket=91))
+    assert "NPA_HARDSHIP_SPECIALIST_REVIEW" in (d_dpd91.crm_staged_action or "")
+
+    # Custom GateConfig.dpd_npa_cliff is honored (not hardcoded to 80!)
+    g_custom = SafetyGate(cfg=GateConfig(dpd_npa_cliff=75, dpd_npa_threshold=90), account_locked=True)
+    d_dpd75 = g_custom.decide(_obs(voiced_ratio=0.0), _ctx(dpd_bucket=75))
+    assert "24H_SENIOR_SPECIALIST_CALLBACK" in (d_dpd75.crm_staged_action or "")
 
 
 def test_m25_deescalation_loop_and_arousal_drop_reset() -> None:
-    # 1. Sustained angry without arousal dropping by >= 0.10 escalates at window 25
+    # 1. Sustained angry without arousal dropping by >= 0.10 escalates in-call to supervisor (no 7d freeze!)
     g = SafetyGate(cfg=GateConfig(deescalation_max_windows=25))
     angry_obs = _obs(arousal=0.60, probs=(0.10, 0.10, 0.65, 0.05, 0.10))
     for w in range(24):
@@ -231,7 +270,10 @@ def test_m25_deescalation_loop_and_arousal_drop_reset() -> None:
     d25 = g.decide(angry_obs, _ctx())
     assert d25.action == "hand off to a human agent"
     assert d25.reason_codes == ("R-DEESCALATION-FAILED",)
-    assert d25.account_locked_sqlite is True
+    assert d25.latched_in_call is True
+    assert d25.account_locked_sqlite is False
+    assert d25.queue_tier == "TIER1_SUPERVISOR_ESCALATION"
+    assert "SUPERVISOR_WARM_TRANSFER" in (d25.crm_staged_action or "")
 
     # 2. Arousal drop >= 0.10 resets the de-escalation timer
     g2 = SafetyGate(cfg=GateConfig(deescalation_max_windows=5))

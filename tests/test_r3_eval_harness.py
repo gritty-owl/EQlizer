@@ -36,3 +36,43 @@ def test_results_summary_table_contains_all_7_official_metrics() -> None:
         "Streaming CPU Latency",
     ):
         assert required in txt, f"Missing mandatory metric row: {required}"
+
+
+def test_p2_invariance_stratified_speaker_sampling_covers_all_speakers_and_sentences() -> None:
+    from eval.invariance import _stratified_speaker_sample
+
+    # ActorID-sorted rows grouped by sentence_id (mimicking CREMA-D summaryTable.csv ordering)
+    rows = [
+        {"speaker_id": f"SPK_{s:02d}", "sentence_id": str(sent)}
+        for s in range(10)
+        for sent in range(12)
+    ]
+    sample = _stratified_speaker_sample(rows, limit=40, seed=42)
+    assert len(sample) == 40
+    assert len({r["speaker_id"] for r in sample}) == 10
+    assert len({r["sentence_id"] for r in sample}) >= 8
+
+
+def test_iitkgp_curated_split_speaker_disjoint_and_gender_balanced() -> None:
+    """Verify IITKGP-SEHSC curation (when mounted) is strictly speaker-disjoint and 2F+2M train / 1F+1M val / 2F+2M test."""
+    from data.splits import build_iitkgp_records
+
+    iit_dir = Path(__file__).resolve().parents[1] / "data" / "raw" / "iitkgp_sehsc"
+    if not iit_dir.exists():
+        return
+    recs = build_iitkgp_records(iit_dir)
+    assert len(recs) == 3240
+    tr_spks = {r.speaker_id for r in recs if r.split == "train"}
+    va_spks = {r.speaker_id for r in recs if r.split == "val"}
+    te_spks = {r.speaker_id for r in recs if r.split == "test"}
+    assert tr_spks.isdisjoint(va_spks)
+    assert tr_spks.isdisjoint(te_spks)
+    assert va_spks.isdisjoint(te_spks)
+    assert len(tr_spks) == 4 and len(va_spks) == 2 and len(te_spks) == 4
+    va_f_spks = {r.speaker_id for r in recs if r.split == "val" and r.gender == "female"}
+    va_m_spks = {r.speaker_id for r in recs if r.split == "val" and r.gender == "male"}
+    te_f_spks = {r.speaker_id for r in recs if r.split == "test" and r.gender == "female"}
+    te_m_spks = {r.speaker_id for r in recs if r.split == "test" and r.gender == "male"}
+    assert len(va_f_spks) == 1 and len(va_m_spks) == 1
+    assert len(te_f_spks) == 2 and len(te_m_spks) == 2
+    assert all(r.speaker_id.startswith("IITKGP_") for r in recs)

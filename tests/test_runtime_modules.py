@@ -135,6 +135,58 @@ def test_sqlite_cross_call_lock_erase_and_dispatcher(tmp_path) -> None:
     assert store2.erase_call("C2") == {"deleted_rows": 0, "retained_legal_hold": 1}
     assert store2.supervisor_resolve_lock("SPK_02", supervisor_id="SUP-1") is True
     assert store2.is_account_locked("SPK_02") is False
+
+    # 3. P0 REGRESSION: Repeat distress AFTER supervisor resolution MUST re-lock cleanly (no INSERT OR IGNORE bug!)
+    ctx_b_repeat = GateContext(call_id="C3-REPEAT", borrower_token="SPK_02", dpd_bucket=45)
+    g_dis2 = SafetyGate()
+    g_dis2.decide(obs_d, ctx_b_repeat)
+    dec_d2 = g_dis2.decide(obs_d, ctx_b_repeat)
+    store2.log_decision(ctx_b_repeat, dec_d2, legal_hold=True, lock_ttl_sec=60.0)
+    assert store2.is_account_locked("SPK_02") is True
+    active = store2.get_active_lock("SPK_02")
+    assert active is not None and active["source_call_id"] == "C3-REPEAT"
+    # Lock expires automatically past TTL
+    assert store2.is_account_locked("SPK_02", now_ts=active["expires_ts_utc"] + 1.0) is False
+
+    # 4. P0 REGRESSION: ActionDispatcher routes R-HARDSHIP, R-DEESCALATION-FAILED, R-CORRUPT-STATE, & DPD>90 accurately
+    disp2 = ActionDispatcher(store2)
+    d_hard_ok = SafetyGate().decide(
+        WindowObservation(1.0, 0.8, 0.1, 15.0, -0.2, -0.3, (0.2, 0.05, 0.05, 0.65, 0.05)),
+        GateContext(call_id="C-H1", borrower_token="SPK_H", dpd_bucket=45, hardship_eligible=True),
+    )
+    ev_h_ok = disp2.confirm_crm_action(
+        GateContext(call_id="C-H1", borrower_token="SPK_H", dpd_bucket=45, hardship_eligible=True),
+        d_hard_ok,
+        agent_id="AGT-1",
+    )
+    assert ev_h_ok["endpoint"] == "POST /crm/surface-approved-restructuring-options"
+
+    d_hard_no = SafetyGate().decide(
+        WindowObservation(1.0, 0.8, 0.1, 15.0, -0.2, -0.3, (0.2, 0.05, 0.05, 0.65, 0.05)),
+        GateContext(call_id="C-H2", borrower_token="SPK_H2", dpd_bucket=45, hardship_eligible=False),
+    )
+    ev_h_no = disp2.confirm_crm_action(
+        GateContext(call_id="C-H2", borrower_token="SPK_H2", dpd_bucket=45, hardship_eligible=False),
+        d_hard_no,
+        agent_id="AGT-1",
+    )
+    assert ev_h_no["endpoint"] == "POST /crm/log-hardship-credit-review"
+
+    d_npa = SafetyGate(account_locked=True).decide(
+        WindowObservation(1.0, 0.0, 1.0, 15.0, 0.0, 0.0, (0.9, 0.025, 0.025, 0.025, 0.025)),
+        GateContext(call_id="C-NPA", borrower_token="SPK_NPA", dpd_bucket=105),
+    )
+    ev_npa = disp2.confirm_crm_action(
+        GateContext(call_id="C-NPA", borrower_token="SPK_NPA", dpd_bucket=105),
+        d_npa,
+        agent_id="AGT-1",
+    )
+    assert ev_npa["endpoint"] == "POST /specialists/npa-hardship-review"
+    assert len(store2.get_confirmed_crm_events(limit=10)) >= 4
+
+    # Data Principal erasure removes non-held borrower records cleanly
+    erased_b = store2.erase_borrower("SPK_H")
+    assert erased_b["deleted_crm_rows"] >= 1
     store2.close()
 
 

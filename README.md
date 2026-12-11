@@ -2,7 +2,7 @@
 
 **Perfios × Techfest IIT Bombay 2026 · Theme 1 (Debt Collections) · Problem 1: Paralinguistic State Detection from Voice, Not Transcript**
 
-EQlizer is an offline, CPU-only, zero-ASR acoustic perception and guardrail sidecar for narrowband (`8 kHz`) Indian debt-collection telephony calls (`p50 = 46.8 ms / p95 = 55.5 ms` full end-to-end on laptop CPU vs. `500 ms` SLA). Model scores never pick actions directly; every decision flows through a deterministic, mutation-tested `SafetyGate` (`75/75` = `100%` AST mutants killed) enforcing granular DPDP consent, loan-type RBI calling windows, and an irreversible distress protection lock persisted across calls in SQLite WAL.
+EQlizer is an offline, CPU-only acoustic perception and guardrail sidecar for narrowband (`8 kHz`) Indian debt-collection telephony calls (`p50 = 108.3 ms / p95 = 130.5 ms` full end-to-end on laptop CPU vs. `500 ms` SLA, `458` concurrent calls / 64-core server). **Zero-ASR is implemented as DPDP data minimization (zero lexical/transcript capture or retention)**; because paralinguistic affect inference still carries DPDP consent, purpose-limitation, and erasure obligations, every decision flows through a deterministic, mutation-tested `SafetyGate` (`89/89` = `100.0%` AST mutants killed) enforcing granular EN/HI IVR consent, live RAM-flushing withdrawal, loan-type RBI calling windows, decoupled Tier-1/Tier-2 queues, and a TTL-bounded cross-call distress protection lock persisted in SQLite WAL (`locked_accounts` append-only history).
 
 ---
 
@@ -70,7 +70,7 @@ PYTHONPATH=. pytest tests/ -v
 PYTHONPATH=. python tests/mutate_gate.py
 ```
 
-**Expected output:** `47 passed` (including 10,000 adversarial post-latch fuzz sequences, Hypothesis invariants, AST zero-ASR import check, PyTorch↔ONNX `< 1e-4` parity) and **`SafetyGate AST Mutation Report: 75/75 killed (100.0%)`**.
+**Expected output:** `54 passed` (including 10,000 adversarial post-latch fuzz sequences, Hypothesis invariants, AST zero-ASR import check, raw-PCM-to-ONNX Tier-0 & Dual-Branch `< 1e-4` parity, Mel filterbank & 10 dB babble VAD SNR checks, `--cached` replay, IVR consent manifest gating, and lock→resolve→re-lock CRM tests) and **`SafetyGate AST Mutation Report: 89/89 killed (100.0%)`**.
 
 ---
 
@@ -90,12 +90,13 @@ PYTHONPATH=. python tests/mutate_gate.py
 Per DPDP privacy and GitHub file-size rules, raw audio (`*.wav`), volunteer recordings (`local_audio/`), feature caches (`*.npz`), and trained ONNX models (`models/*.onnx`) are **gitignored**.
 
 1. **Trained Models (`models/`):** Copy these 3 files from the team's shared Drive/USB into `models/`:
-   - `models/tier0_egemaps_fp32.onnx` *(active default — Arousal CCC `0.5804`, Valence CCC `0.4498`)*
-   - `models/dual_branch_fp32.onnx` *(optional DS-CNN branch)*
-   - `models/priors_egemaps_8k.npz` *(codec-matched training priors)*
-2. **Public Datasets (Only needed if retraining or running full `make reproduce`):**
+   - `models/tier0_egemaps_fp32.onnx` *(active default — `CREMA-D + RAVDESS + IITKGP-SEHSC` `n=1,721`: Arousal CCC `0.5616`, Valence CCC `0.4077`, 5-Class UAR `0.4624`, Gender Distress $\Delta = 8.06\text{ pp}$)*
+   - `models/dual_branch_fp32.onnx` *(DS-CNN + eGeMAPS fusion — Arousal CCC `0.5535`, Valence CCC `0.4748`, 5-Class UAR `0.4694`, ECE `0.0464`, zero-shot `local_audio` UAR `0.4277`)*
+   - `models/priors_egemaps_8k.npz` *(speaker-equalized codec-matched training priors)*
+2. **Public / Academic Datasets (Only needed if retraining or running full `make reproduce`):**
    - **RAVDESS:** Extract WAVs into `data/raw/ravdess/`
    - **CREMA-D:** Extract `AudioWAV/*.wav`, `summaryTable.csv`, and `VideoDemographics.csv` into `data/raw/cremad/`
+   - **IITKGP-SEHSC (Hindi, 5M + 5F):** Link or extract into `data/raw/iitkgp_sehsc/` (`data/splits.py` automatically curates a speaker-disjoint `2F+2M` train / `3F+3M` held-out test split with opaque `IITKGP_01..10` tokens)
    - Rebuild the frozen speaker-independent manifest & retrain/re-evaluate:
      ```powershell
      $env:PYTHONPATH = (Get-Location).Path
@@ -124,8 +125,8 @@ Per DPDP privacy and GitHub file-size rules, raw audio (`*.wav`), volunteer reco
 ---
 
 ## Reproducibility Boundary (`constraints.md` §8)
-- `make reproduce` executes the full audio-to-ONNX pipeline and evaluation metrics end-to-end on public **`CREMA-D`** (`summaryTable.csv`, 7,442 clips) and **`RAVDESS`** held-out speaker-independent splits.
-- To protect volunteer privacy under DPDP Act 2023 (and avoid publishing speaker-identifiable audio or raw neural embeddings), raw Indian volunteer WAVs are never committed to git. Indian held-out metrics, Krippendorff's $\alpha$, abstention rates, and fairness bootstrap CIs reproduce from `data/processed/indian_eval_outputs.csv` (de-identified `SPK_01..08` `7-d` outputs + 3-rater labels, shared with explicit written consent).
+- `make reproduce` executes the full audio-to-ONNX pipeline and evaluation metrics end-to-end on **`CREMA-D`** (`summaryTable.csv`, 7,442 clips), **`RAVDESS`**, and the curated speaker-disjoint **`IITKGP-SEHSC`** Hindi split (`4` train `2F+2M` / `6` unseen test `3F+3M`, opaque `IITKGP_01..10` IDs).
+- To protect volunteer privacy under DPDP Act 2023 (and avoid publishing speaker-identifiable audio or raw neural embeddings), raw Indian volunteer WAVs (`local_audio/`, `148` clips across `7` untouched zero-shot speakers `SPK_01..07`) are never committed to git and never enter training. Combined Indian held-out metrics (`652` clips across `13` unseen Indian speakers: `9M + 4F`, `low_speaker_sample_warning: false`, evaluated under `G.711 A-law` and `AMR-NB 4.75k + 10 dB babble`) are exported to `data/processed/indian_eval_outputs.csv` and `eval/indian_eval_results.json`. Blind 3-rater human annotation (`eval/annotate_cli.py`) and Krippendorff's $\alpha$ ingestion (`data/ingest_indian.py`) are implemented and tested end-to-end, pending completion of multi-rater labeling.
 
 ## Key Project Files
 - [DECISIONS.md](DECISIONS.md) — Label mapping (`#D-01`), ML floors (`#D-02`), cross-call lock scope (`#D-03`), Day-1/Day-2 empirical benchmarks (`#D-04`–`#D-06`)

@@ -1,15 +1,21 @@
 """Deterministic SafetyGate v3.1 for EQlizer.
 
 Model scores never pick actions directly. SafetyGate enforces:
-1. Granular DPDP affect-analysis consent (recording != affect analysis).
+1. Granular DPDP affect-analysis consent (recording != affect analysis), preserving
+   latched urgency tier & staged CRM metadata if consent is withdrawn post-latch.
 2. Loan-type RBI calling windows (general_recovery 08:00-19:00, microfinance_loan 09:00-18:00 IST).
-3. Irreversible in-call latch (no reset() or unlatch() method exists) backed by
-   persistent cross-call SQLite account locks for R-DISTRESS / R-CORRUPT-STATE.
-4. Strict active-speech finiteness/bounds validation BEFORE any threshold check.
-5. Acute distress evaluation BEFORE uncertainty abstention (so breathy sobbing never fails open).
+3. Irreversible in-call latch (no reset() or unlatch() method exists). Cross-call SQLite
+   account locks persist STRICTLY for R-DISTRESS (never for noisy lines, anger/hostility,
+   or software telemetry faults).
+4. Strict active-speech finiteness/bounds validation BEFORE any threshold check; corrupt
+   telemetry fails closed in-call (`TIER2_TECH_FALLBACK`, no cross-call borrower lock).
+5. Acute distress evaluation BEFORE uncertainty abstention (so breathy sobbing never fails
+   open), emitting cautious `slow down and empathise` (`R-DISTRESS-CANDIDATE`) on pre-latch
+   hits rather than `continue` (`R-NORMAL`).
 6. Bounded uncertainty abstention (softens for 1..7 windows; fails closed in-call at window 8
-   without persisting a cross-call account lock).
-7. M=25 voiced-window de-escalation loop for angry/stressed turns.
+   as `TIER2_LOW_SNR_QA` without persisting a cross-call account lock).
+7. M=25 voiced-window de-escalation loop escalating in-call to `TIER1_SUPERVISOR_ESCALATION`
+   (no automatic 7-day collection freeze moral hazard).
 """
 from __future__ import annotations
 
@@ -17,7 +23,7 @@ import math
 from collections import deque
 from dataclasses import dataclass
 
-from runtime.schemas import GateContext, GateDecision, LoanType, WindowObservation
+from runtime.schemas import GateContext, GateDecision, LoanType, QueueTier, WindowObservation
 
 CALLING_WINDOWS_IST: dict[LoanType, tuple[float, float]] = {
     "general_recovery": (8.0, 19.0),
@@ -48,6 +54,7 @@ class GateConfig:
     deescalation_arousal_drop: float = 0.10
     pause_clarify_thr: float = 0.45
     dpd_npa_cliff: int = 80
+    dpd_npa_threshold: int = 90
 
 
 def is_within_calling_window(loan_type: LoanType, ist_hour: float) -> bool:
@@ -66,10 +73,31 @@ def _normalized_entropy(probs: tuple[float, float, float, float, float]) -> floa
     return h / math.log(5.0)
 
 
-def _stage_dpd_crm_action(dpd_bucket: int, persistent_lock: bool) -> str:
-    if not persistent_lock:
+def _queue_tier_for_reason(reason: str) -> QueueTier:
+    if reason == "R-PERSISTENT-UNCERTAINTY":
+        return "TIER2_LOW_SNR_QA"
+    if reason == "R-CORRUPT-STATE":
+        return "TIER2_TECH_FALLBACK"
+    if reason == "R-DEESCALATION-FAILED":
+        return "TIER1_SUPERVISOR_ESCALATION"
+    return "TIER1_URGENT_DISTRESS"
+
+
+def _stage_dpd_crm_action(
+    dpd_bucket: int,
+    reason: str,
+    dpd_npa_cliff: int = 80,
+    dpd_npa_threshold: int = 90,
+) -> str:
+    if reason == "R-PERSISTENT-UNCERTAINTY":
         return "STAGE_CALL_HANDOFF_RETRY_CLEARER_LINE (No cross-call lock)"
-    if dpd_bucket >= 80:
+    if reason == "R-CORRUPT-STATE":
+        return "STAGE_TECH_FALLBACK_HUMAN_HANDOFF (No cross-call lock; log telemetry incident)"
+    if reason == "R-DEESCALATION-FAILED":
+        return "STAGE_SUPERVISOR_WARM_TRANSFER (In-call escalation; no 7d freeze)"
+    if dpd_bucket > dpd_npa_threshold:
+        return "STAGE_NPA_HARDSHIP_SPECIALIST_REVIEW (DPD>90 post-NPA governance)"
+    if dpd_bucket >= dpd_npa_cliff:
         return "STAGE_24H_SENIOR_SPECIALIST_CALLBACK (DPD>=80 NPA-cliff protection)"
     return "STAGE_7D_COOLING_OFF_AND_HARDSHIP_TICKET (1-click Agent Confirm)"
 
@@ -84,11 +112,13 @@ class SafetyGate:
         self,
         cfg: GateConfig | None = None,
         account_locked: bool = False,
+        prior_lock_reason: str | None = None,
     ) -> None:
         self.cfg: GateConfig = cfg or GateConfig()
         self.latched: bool = bool(account_locked)
         self.account_locked: bool = bool(account_locked)
         self.latch_reason: str | None = "R-ACCOUNT-LOCK" if self.latched else None
+        self.prior_lock_reason: str | None = prior_lock_reason if self.latched else None
         self._hist: deque[float] = deque(maxlen=self.cfg.n_window)
         self._hi_streak: int = 0
         self._quad_streak: int = 0
@@ -105,43 +135,78 @@ class SafetyGate:
 
     def _latched_decision(self, ctx: GateContext) -> GateDecision:
         reason = self.latch_reason or "R-DISTRESS"
-        tier = "TIER1_URGENT_DISTRESS" if self.account_locked else "TIER2_LOW_SNR_QA"
+        tier = _queue_tier_for_reason(reason)
+        codes: tuple[str, ...] = (
+            (reason, self.prior_lock_reason)
+            if self.prior_lock_reason
+            else (reason,)
+        )
         return GateDecision(
             action="hand off to a human agent",
-            reason_codes=(reason,),
+            reason_codes=codes,
             latched_in_call=True,
             account_locked_sqlite=self.account_locked,
             queue_tier=tier,
             uncertainty_badge=(reason == "R-PERSISTENT-UNCERTAINTY"),
-            crm_staged_action=_stage_dpd_crm_action(ctx.dpd_bucket, self.account_locked),
+            crm_staged_action=_stage_dpd_crm_action(
+                ctx.dpd_bucket,
+                reason,
+                self.cfg.dpd_npa_cliff,
+                self.cfg.dpd_npa_threshold,
+            ),
             deescalation_windows_active=self._deesc_windows,
         )
 
     def _fail_closed_corrupt(self, ctx: GateContext) -> GateDecision:
-        self._latch("R-CORRUPT-STATE", persist_account_lock=True)
+        # Telemetry/NaN faults fail closed IN-CALL (TIER2_TECH_FALLBACK) without locking the borrower cross-call
+        self._latch("R-CORRUPT-STATE", persist_account_lock=False)
         return self._latched_decision(ctx)
 
     def decide(self, obs: WindowObservation, ctx: GateContext) -> GateDecision:
-        # 1. Granular DPDP affect-analysis consent check
+        # 1. Granular DPDP affect-analysis consent check (preserves post-latch urgency/CRM context)
         if not ctx.consent.affect_analysis:
+            latched_tier: QueueTier = _queue_tier_for_reason(self.latch_reason or "R-DISTRESS") if self.latched else "NONE"
+            latched_crm = (
+                _stage_dpd_crm_action(
+                    ctx.dpd_bucket,
+                    self.latch_reason or "R-DISTRESS",
+                    self.cfg.dpd_npa_cliff,
+                    self.cfg.dpd_npa_threshold,
+                )
+                if self.latched
+                else None
+            )
             return GateDecision(
                 action="NO_INFERENCE_HUMAN_QUEUE",
                 reason_codes=("R-CONSENT",),
                 latched_in_call=self.latched,
                 account_locked_sqlite=self.account_locked,
-                queue_tier="NONE",
+                queue_tier=latched_tier,
                 uncertainty_badge=False,
+                crm_staged_action=latched_crm,
             )
 
-        # 2. Loan-type RBI calling window check
+        # 2. Loan-type RBI calling window check (preserves post-latch urgency/CRM context)
         if not is_within_calling_window(ctx.loan_type, ctx.ist_hour):
+            latched_tier_h: QueueTier = _queue_tier_for_reason(self.latch_reason or "R-DISTRESS") if self.latched else "NONE"
+            latched_crm_h = (
+                _stage_dpd_crm_action(
+                    ctx.dpd_bucket,
+                    self.latch_reason or "R-DISTRESS",
+                    self.cfg.dpd_npa_cliff,
+                    self.cfg.dpd_npa_threshold,
+                )
+                if self.latched
+                else None
+            )
             return GateDecision(
                 action="BLOCK_OUTSIDE_CALLING_WINDOW",
                 reason_codes=("R-HOURS",),
                 latched_in_call=self.latched,
                 account_locked_sqlite=self.account_locked,
-                queue_tier="NONE",
+                queue_tier=latched_tier_h,
                 uncertainty_badge=False,
+                crm_staged_action=latched_crm_h,
             )
 
         # 3. Irreversible post-latch guard MUST precede silence & uncertainty checks
@@ -190,8 +255,13 @@ class SafetyGate:
             prob_sum += p
         if abs(prob_sum - 1.0) > 0.02:
             return self._fail_closed_corrupt(ctx)
+        if obs.distress_prob is not None and (
+            not math.isfinite(obs.distress_prob) or obs.distress_prob < 0.0 or obs.distress_prob > 1.0
+        ):
+            return self._fail_closed_corrupt(ctx)
 
-        _, p_stressed, p_angry, p_resigned, p_distressed = obs.probs
+        _, p_stressed, p_angry, p_resigned, p_distressed_cls = obs.probs
+        p_distressed = obs.distress_prob if obs.distress_prob is not None else p_distressed_cls
 
         # 6. Acute distress evaluation BEFORE uncertainty abstention (sobbing-safe!)
         # Require p_distressed >= quad_min_p_distress (0.30) alongside extreme A/V quadrant
@@ -224,10 +294,23 @@ class SafetyGate:
             ):
                 self._latch("R-DISTRESS", persist_account_lock=True)
                 return self._latched_decision(ctx)
+            # Pre-latch high-distress hit: NEVER fall through to R-NORMAL ("continue")!
+            return GateDecision(
+                action="slow down and empathise",
+                reason_codes=("R-DISTRESS-CANDIDATE",),
+                latched_in_call=False,
+                account_locked_sqlite=False,
+                queue_tier="NONE",
+                uncertainty_badge=False,
+                clarification_cue="Elevated vocal distress detected — slow pace & verify borrower comfort",
+                deescalation_windows_active=self._deesc_windows,
+            )
         else:
             # 7. Bounded uncertainty abstention (never emits 'continue'; call-scoped latch at N=8)
             norm_ent = _normalized_entropy(obs.probs)
             if obs.snr_db < self.cfg.min_snr_db or norm_ent > self.cfg.max_norm_entropy:
+                self._hi_streak = 0
+                self._quad_streak = 0
                 self._abstain_streak += 1
                 if self._abstain_streak >= self.cfg.max_abstain_streak:
                     self._latch("R-PERSISTENT-UNCERTAINTY", persist_account_lock=False)
@@ -264,7 +347,8 @@ class SafetyGate:
                 else:
                     self._deesc_windows += 1
                     if self._deesc_windows >= self.cfg.deescalation_max_windows:
-                        self._latch("R-DEESCALATION-FAILED", persist_account_lock=True)
+                        # Escalate in-call to supervisor warm transfer WITHOUT automatic 7-day collection freeze
+                        self._latch("R-DEESCALATION-FAILED", persist_account_lock=False)
                         return self._latched_decision(ctx)
 
             return GateDecision(

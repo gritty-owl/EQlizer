@@ -12,7 +12,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from runtime.audio_dsp import RingBuffer8k, SobbingSafeVADTracker, SR_8K
+from runtime.audio_dsp import (
+    CausalTelephonyBandpass8k,
+    RingBuffer8k,
+    SR_8K,
+    SobbingSafeVADTracker,
+    WIN_SAMPLES_8K,
+    sanitize_headroom_8k,
+)
 from runtime.audit_store import DPDPAuditStore
 from runtime.dispatcher import ActionDispatcher, HandoffPacket
 from runtime.normaliser import PriorClampedNormaliser
@@ -81,24 +88,30 @@ class StreamingSession:
         gate_cfg: GateConfig | None = None,
         ema_alpha: float = 0.45,
         ui_hold_sec: float = 5.0,
+        apply_dsp: bool = True,
     ) -> None:
         self.ctx = ctx
         self.audit_store = audit_store
         self.dispatcher = ActionDispatcher(audit_store)
         self.ring = RingBuffer8k()
         self.vad = SobbingSafeVADTracker(sr=SR_8K)
+        self._bp_filter = CausalTelephonyBandpass8k()
+        self.apply_dsp = apply_dsp
         self.normaliser = PriorClampedNormaliser(priors=normaliser_priors)
         self.predictor = predictor or StubAcousticPredictor()
         self.egemaps_extractor = egemaps_extractor
+        active_lock = audit_store.get_active_lock(ctx.borrower_token)
         self.gate = SafetyGate(
             cfg=gate_cfg,
-            account_locked=audit_store.is_account_locked(ctx.borrower_token),
+            account_locked=(active_lock is not None),
+            prior_lock_reason=(active_lock["reason_code"] if active_lock else None),
         )
         self.ema_alpha = ema_alpha
         self.ui_hold_sec = ui_hold_sec
         self._ema_a: float | None = None
         self._ema_v: float | None = None
         self._ema_p: np.ndarray | None = None
+        self._ema_d: float | None = None
         self._t_sec: float = 0.0
         self._last_ui_action: str = "continue"
         self._last_ui_change_t: float = -999.0
@@ -108,6 +121,7 @@ class StreamingSession:
         from dataclasses import replace
 
         self.ring.flush()
+        self._bp_filter.reset()
         self.ctx = replace(
             self.ctx,
             consent=replace(self.ctx.consent, affect_analysis=False),
@@ -133,27 +147,79 @@ class StreamingSession:
             self.audit_store.log_decision(self.ctx, dec)
             return StepOutput(obs, dec, None, dec.action)
 
+        if self.apply_dsp:
+            chunk_8k = self._bp_filter.process(sanitize_headroom_8k(chunk_8k))
         self.ring.push(chunk_8k)
-        win_8k, win_16k = self.ring.get_window()
+        needs_16k = hasattr(self.predictor, "wavlm_sess")
+        if needs_16k:
+            win_8k, win_16k = self.ring.get_window()
+        else:
+            win_8k = self.ring.get_window_8k()
+            win_16k = np.empty(0, dtype=np.float32)
         vad_m = self.vad.analyze_window(win_8k)
+        is_voiced = vad_m.voiced_ratio >= self.gate.cfg.min_voiced_ratio
 
         if self.egemaps_extractor is not None:
-            raw_88 = self.egemaps_extractor.extract(win_8k)
+            # Avoid 1.5 s / 0.5 s cold-start digital zero-padding distorting openSMILE loudness/voiced stats
+            eg_win = (
+                self.ring.get_active_filled_8k()
+                if (SR_8K // 2 <= self.ring._filled < WIN_SAMPLES_8K)
+                else win_8k
+            )
+            raw_88 = self.egemaps_extractor.extract(eg_win)
         else:
             raw_88 = np.zeros(88, dtype=np.float32)
-        norm_93 = self.normaliser.transform(raw_88, is_voiced=(vad_m.voiced_ratio >= 0.15))
+        norm_93 = self.normaliser.transform(raw_88, is_voiced=is_voiced)
 
-        a_raw, v_raw, p_raw = self.predictor.predict(win_8k, win_16k, norm_93)
+        pred_out = self.predictor.predict(win_8k, win_16k, norm_93)
+        if len(pred_out) >= 4:
+            a_raw, v_raw, p_raw, d_raw = pred_out[0], pred_out[1], pred_out[2], float(pred_out[3])
+        else:
+            a_raw, v_raw, p_raw = pred_out[0], pred_out[1], pred_out[2]
+            d_raw = None
+
         p_arr = np.asarray(p_raw, dtype=np.float64)
+        raw_finite = (
+            math.isfinite(a_raw)
+            and math.isfinite(v_raw)
+            and p_arr.shape == (5,)
+            and bool(np.all(np.isfinite(p_arr)))
+            and (d_raw is None or math.isfinite(d_raw))
+        )
 
-        if self._ema_a is None or not math.isfinite(self._ema_a):
+        if not raw_finite:
+            # Propagate corrupt/NaN predictor outputs immediately so SafetyGate fails closed (R-CORRUPT-STATE)
+            out_a, out_v, out_p, out_d = a_raw, v_raw, p_arr, d_raw
+        elif not is_voiced:
+            # Do NOT fold unvoiced/silence windows into the causal speech EMA (prevents 1-2 s breathing
+            # pauses mid-sobbing from washing out p_distressed).
+            if self._ema_a is not None and self._ema_v is not None and self._ema_p is not None:
+                out_a, out_v, out_p, out_d = self._ema_a, self._ema_v, self._ema_p, self._ema_d
+            else:
+                out_a, out_v, out_p, out_d = a_raw, v_raw, p_arr, d_raw
+        elif (
+            self._ema_a is None
+            or self._ema_v is None
+            or self._ema_p is None
+            or not math.isfinite(self._ema_a)
+            or not math.isfinite(self._ema_v)
+            or not bool(np.all(np.isfinite(self._ema_p)))
+            or (d_raw is not None and (self._ema_d is None or not math.isfinite(self._ema_d)))
+        ):
             self._ema_a, self._ema_v, self._ema_p = a_raw, v_raw, p_arr
+            self._ema_d = d_raw
+            out_a, out_v, out_p, out_d = self._ema_a, self._ema_v, self._ema_p, self._ema_d
         else:
             al = self.ema_alpha
             self._ema_a = al * a_raw + (1.0 - al) * self._ema_a
             self._ema_v = al * v_raw + (1.0 - al) * self._ema_v
             self._ema_p = al * p_arr + (1.0 - al) * self._ema_p
             self._ema_p = self._ema_p / max(float(np.sum(self._ema_p)), 1e-9)
+            if d_raw is not None and self._ema_d is not None:
+                self._ema_d = al * d_raw + (1.0 - al) * self._ema_d
+            else:
+                self._ema_d = d_raw
+            out_a, out_v, out_p, out_d = self._ema_a, self._ema_v, self._ema_p, self._ema_d
 
         lat_ms = (time.perf_counter() - t0) * 1000.0
         obs = WindowObservation(
@@ -161,17 +227,26 @@ class StreamingSession:
             voiced_ratio=vad_m.voiced_ratio,
             pause_ratio=vad_m.pause_ratio,
             snr_db=vad_m.snr_db,
-            arousal=float(np.clip(self._ema_a, -1.0, 1.0)),
-            valence=float(np.clip(self._ema_v, -1.0, 1.0)),
-            probs=tuple(float(x) for x in self._ema_p),
+            arousal=float(np.clip(out_a, -1.0, 1.0)) if math.isfinite(out_a) else float("nan"),
+            valence=float(np.clip(out_v, -1.0, 1.0)) if math.isfinite(out_v) else float("nan"),
+            probs=tuple(float(x) for x in out_p),
             latency_ms=lat_ms,
             mono_bleed_warning=mono_bleed_warning,
+            distress_prob=(
+                float(np.clip(out_d, 0.0, 1.0))
+                if (out_d is not None and math.isfinite(out_d))
+                else out_d
+            ),
         )
         dec = self.gate.decide(obs, self.ctx)
         self.audit_store.log_decision(self.ctx, dec, legal_hold=dec.account_locked_sqlite)
 
-        # 5 s anti-flicker hold for non-latched UI actions (latches bypass hold immediately!)
-        if dec.latched_in_call or dec.action in ("BLOCK_OUTSIDE_CALLING_WINDOW", "NO_INFERENCE_HUMAN_QUEUE"):
+        # 5 s anti-flicker hold for non-latched UI actions (latches & caution alerts bypass hold immediately!)
+        if (
+            dec.latched_in_call
+            or dec.action in ("BLOCK_OUTSIDE_CALLING_WINDOW", "NO_INFERENCE_HUMAN_QUEUE")
+            or any(rc in dec.reason_codes for rc in ("R-UNCERTAIN-AUDIO", "R-DISTRESS-CANDIDATE"))
+        ):
             display_act = dec.action
             self._last_ui_action = display_act
             self._last_ui_change_t = self._t_sec
@@ -182,5 +257,9 @@ class StreamingSession:
         else:
             display_act = self._last_ui_action
 
-        pkt = self.dispatcher.build_handoff_packet(self.ctx, obs, dec) if dec.latched_in_call else None
+        pkt = (
+            self.dispatcher.build_handoff_packet(self.ctx, obs, dec)
+            if (dec.latched_in_call or dec.crm_staged_action is not None)
+            else None
+        )
         return StepOutput(obs, dec, pkt, display_act)

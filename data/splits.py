@@ -1,10 +1,12 @@
-"""Speaker-Independent Frozen Dataset Splits & Label Mapping (#D-01) for EQlizer v3.1.
+"""Speaker-Independent Frozen Dataset Splits & Label Mapping (#D-01, #D-07) for EQlizer v3.1.
 
 Supports:
-- RAVDESS (24 actors, 1,440 speech clips; 2 fixed sentences)
-- CREMA-D (91 actors, 7,442 clips via processedResults/summaryTable.csv; 12 fixed sentences)
+- RAVDESS (24 actors, 1,440 speech clips; 2 fixed English sentences)
+- CREMA-D (91 actors, 7,442 clips via processedResults/summaryTable.csv; 12 fixed English sentences)
+- IITKGP-SEHSC (10 Indian Hindi actors: 5M + 5F, 15 fixed Hindi sentences, curated speaker-disjoint split:
+  4 train [2F+2M, sessions 1..6] + 2 val [1F+1M, sessions 1..2] + 4 held-out test [2F+2M, sessions 1..2])
 
-Enforces ZERO speaker overlap across train/val/test splits (`constraints.md` §6).
+Enforces ZERO speaker overlap across train/val/test splits (`constraints.md` §6) and ZERO acoustic RMS-to-label leakage.
 """
 from __future__ import annotations
 
@@ -22,9 +24,9 @@ CIRCUMPLEX_ANCHORS: dict[str, tuple[float, float]] = {
     "neutral": (0.00, 0.05),
     "calm": (-0.30, 0.30),
     "happy": (0.45, 0.70),
-    "sad": (-0.35, -0.70),
+    "sad": (-0.38, -0.80),
     "angry": (0.75, -0.65),
-    "fearful": (0.70, -0.75),
+    "fearful": (0.72, -0.82),
     "disgust": (0.35, -0.65),
     "surprised": (0.65, 0.25),
 }
@@ -65,8 +67,11 @@ class ClipRecord:
     state_idx: int              # 0..4
     arousal_proxy: float        # [-1, +1]
     valence_proxy: float        # [-1, +1]
-    sentence_id: int            # 0..11 for CREMA-D, 0..1 for RAVDESS, -1 if none
+    sentence_id: int            # 0..11 for CREMA-D, 0..1 for RAVDESS, 0..14 for IITKGP-SEHSC, -1 if none
     is_fixed_sentence: int      # 1 if masked GRL eligible
+    language: str = "EN"        # "EN" | "HI"
+    supervision_mode: str = "fine_5class"
+    binary_distress_target: float = 0.0
 
 
 def _map_to_5state(raw_emotion: str, intensity_0_100: float) -> str | None:
@@ -89,8 +94,9 @@ def _map_to_5state(raw_emotion: str, intensity_0_100: float) -> str | None:
 
 def _scale_circumplex(raw_emotion: str, intensity_0_100: float) -> tuple[float, float]:
     base_a, base_v = CIRCUMPLEX_ANCHORS.get(raw_emotion.lower(), (0.0, 0.0))
-    # Continuous radial scaling in [0.55, 1.15] driven by perceived/directed intensity
-    scale = 0.55 + 0.60 * max(0.0, min(1.0, intensity_0_100 / 100.0))
+    # Continuous radial scaling in [0.55, 1.20] so high-intensity sad/fearful reach SafetyGate's
+    # quiet-distress (valence <= -0.75) and high-arousal breakdown (valence <= -0.65, arousal >= 0.40) quadrants.
+    scale = 0.55 + 0.65 * max(0.0, min(1.0, intensity_0_100 / 100.0))
     a = max(-1.0, min(1.0, base_a * scale))
     v = max(-1.0, min(1.0, base_v * scale))
     return round(a, 4), round(v, 4)
@@ -161,6 +167,8 @@ def build_ravdess_records(ravdess_root: str | Path) -> list[ClipRecord]:
                 valence_proxy=v_proxy,
                 sentence_id=sent_id,
                 is_fixed_sentence=1,
+                supervision_mode="fine_5class",
+                binary_distress_target=1.0 if state == "distressed" else 0.0,
             )
         )
     return records
@@ -252,8 +260,104 @@ def build_cremad_records(cremad_root: str | Path) -> list[ClipRecord]:
                 valence_proxy=v_proxy,
                 sentence_id=sent_id,
                 is_fixed_sentence=1 if sent_id >= 0 else 0,
+                supervision_mode="fine_5class",
+                binary_distress_target=1.0 if state == "distressed" else 0.0,
             )
         )
+    return records
+
+
+IITKGP_SPEAKER_META: dict[int, tuple[str, str, str]] = {
+    # Verified from Speaker Info.txt + F0 pitch audit (Spk 1 = 215.0 Hz Female); exact 5F + 5M.
+    # Curated speaker-disjoint split: 4 train (2F + 2M) + 2 val (1F + 1M) + 4 test (2F + 2M)
+    # so validation checkpointing, calibration, and SafetyGate sweeps include Indian Hindi speech.
+    1: ("female", "18-30", "train"),
+    2: ("female", "18-30", "train"),
+    6: ("male", "18-30", "train"),
+    7: ("male", "31-50", "train"),
+    4: ("female", "18-30", "val"),
+    8: ("male", "18-30", "val"),
+    5: ("female", "18-30", "test"),
+    9: ("female", "18-30", "test"),
+    3: ("male", "31-50", "test"),
+    10: ("male", "18-30", "test"),
+}
+
+IITKGP_EMO_CANON: dict[str, tuple[str, str, str, float, float]] = {
+    # folder -> (raw_emo_for_circumplex, state_label, supervision_mode, fixed_intensity, binary_distress_target)
+    "neutral": ("neutral", "calm_cooperative", "fine_5class", 35.0, 0.0),
+    "happy": ("happy", "calm_cooperative", "fine_5class", 45.0, 0.0),
+    "anger": ("angry", "angry", "fine_5class", 70.0, 0.0),
+    "disgust": ("disgust", "angry", "fine_5class", 60.0, 0.0),
+    "sadness": ("sad", "distressed", "coarse_sad_resigned_distressed", 65.0, 0.70),
+    "fear": ("fearful", "stressed", "coarse_fear_stressed_distressed", 60.0, 0.55),
+}
+
+
+def build_iitkgp_records(
+    iitkgp_root: str | Path,
+    train_sessions: tuple[int, ...] = (1, 2, 3, 4, 5, 6),
+    val_sessions: tuple[int, ...] = (1, 2),
+    test_sessions: tuple[int, ...] = (1, 2),
+) -> list[ClipRecord]:
+    """Parse curated, gender-balanced subset of IITKGP-SEHSC (5M + 5F Indian Hindi) with ZERO RMS leakage.
+
+    - Excludes `surprise` and `sarcastic` (ambiguous valence, consistent with #D-01).
+    - Maps emotions purely from ground-truth folder labels (zero audio reading during labeling):
+      * neutral, happy -> calm_cooperative (fine_5class, binary_distress=0.0)
+      * anger, disgust -> angry (fine_5class, binary_distress=0.0; aligns with #D-01)
+      * sadness -> coarse_sad_resigned_distressed (marginalizes resigned+distressed during training; binary=0.70)
+      * fear -> coarse_fear_stressed_distressed (marginalizes stressed+distressed during training; binary=0.55)
+    - Speaker-disjoint 4 train / 2 val / 4 test split (no speaker overlap).
+    """
+    root = Path(iitkgp_root)
+    if not root.exists():
+        return []
+
+    records: list[ClipRecord] = []
+    for spk_num, (gender, age_band, split) in sorted(IITKGP_SPEAKER_META.items()):
+        spk_dir = root / str(spk_num)
+        if not spk_dir.exists():
+            continue
+        sess_ids = train_sessions if split == "train" else (val_sessions if split == "val" else test_sessions)
+
+        for sess in sess_ids:
+            sess_dir = spk_dir / f"session{sess}"
+            if not sess_dir.exists():
+                continue
+            for emo_folder, (raw_emo, state, sup_mode, intensity, bin_target) in IITKGP_EMO_CANON.items():
+                emo_dir = sess_dir / emo_folder
+                if not emo_dir.exists():
+                    continue
+                for wav in sorted(emo_dir.glob("*.wav")):
+                    # Filename: <spk>.<sess>.<emo>-<01..15>.wav
+                    try:
+                        sent_idx = int(wav.stem.split("-")[-1]) - 1
+                    except ValueError:
+                        sent_idx = -1
+                    a_proxy, v_proxy = _scale_circumplex(raw_emo, intensity)
+                    records.append(
+                        ClipRecord(
+                            clip_id=f"IITKGP_{wav.stem}",
+                            corpus="IITKGP-SEHSC",
+                            wav_path=str(wav.resolve()),
+                            speaker_id=f"IITKGP_{spk_num:02d}",
+                            gender=gender,
+                            age_band=age_band,
+                            split=split,
+                            raw_emotion=raw_emo,
+                            intensity_0_100=round(intensity, 2),
+                            state_label=state,
+                            state_idx=STATE_TO_IDX[state],
+                            arousal_proxy=a_proxy,
+                            valence_proxy=v_proxy,
+                            sentence_id=sent_idx,
+                            is_fixed_sentence=1 if 0 <= sent_idx < 15 else 0,
+                            language="HI",
+                            supervision_mode=sup_mode,
+                            binary_distress_target=bin_target,
+                        )
+                    )
     return records
 
 
@@ -283,7 +387,8 @@ if __name__ == "__main__":
     root_dir = Path(__file__).resolve().parents[1]
     recs = build_ravdess_records(root_dir / "data" / "raw" / "ravdess")
     crema_recs = build_cremad_records(root_dir / "data" / "raw" / "cremad")
-    all_recs = recs + crema_recs
+    iitkgp_recs = build_iitkgp_records(root_dir / "data" / "raw" / "iitkgp_sehsc")
+    all_recs = recs + crema_recs + iitkgp_recs
     verify_speaker_independence(all_recs)
     out_path = root_dir / "data" / "processed" / "manifest_frozen.csv"
     write_manifest_csv(all_recs, out_path)
@@ -291,4 +396,5 @@ if __name__ == "__main__":
 
     print(f"Wrote {len(all_recs)} records to {out_path}")
     print("By corpus & split:", Counter((r.corpus, r.split) for r in all_recs))
+    print("By corpus & gender:", Counter((r.corpus, r.gender, r.split) for r in all_recs))
     print("By 5-state label:", Counter(r.state_label for r in all_recs))

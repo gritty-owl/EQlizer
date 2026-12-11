@@ -30,6 +30,17 @@ def prepare_2_5s_window(pcm_8k: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     - Longer inputs take the causal tail (most recent 2.5 s).
     - Shorter inputs are left-zero-padded so speech aligns at the causal edge.
     """
+    win_8k = prepare_2_5s_window_8k(pcm_8k)
+    win_16k = sig.resample_poly(win_8k, 2, 1).astype(np.float32)
+    if len(win_16k) > WIN_SAMPLES_16K:
+        win_16k = win_16k[:WIN_SAMPLES_16K]
+    elif len(win_16k) < WIN_SAMPLES_16K:
+        win_16k = np.pad(win_16k, (WIN_SAMPLES_16K - len(win_16k), 0))
+    return win_8k, win_16k
+
+
+def prepare_2_5s_window_8k(pcm_8k: np.ndarray) -> np.ndarray:
+    """Fast 8 kHz-only canonical 2.5 s (20_000 sample) window without unused 16 kHz resampling."""
     x = np.asarray(pcm_8k, dtype=np.float32)
     if x.ndim == 2:
         x = x[:, 0]
@@ -39,23 +50,77 @@ def prepare_2_5s_window(pcm_8k: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
 
     if len(x) >= WIN_SAMPLES_8K:
-        win_8k = x[-WIN_SAMPLES_8K:].copy()
-    else:
-        win_8k = np.zeros(WIN_SAMPLES_8K, dtype=np.float32)
-        if len(x) > 0:
-            win_8k[-len(x) :] = x
+        return x[-WIN_SAMPLES_8K:].copy()
+    win_8k = np.zeros(WIN_SAMPLES_8K, dtype=np.float32)
+    if len(x) > 0:
+        win_8k[-len(x) :] = x
+    return win_8k
 
-    win_16k = sig.resample_poly(win_8k, 2, 1).astype(np.float32)
-    if len(win_16k) > WIN_SAMPLES_16K:
-        win_16k = win_16k[:WIN_SAMPLES_16K]
-    elif len(win_16k) < WIN_SAMPLES_16K:
-        win_16k = np.pad(win_16k, (WIN_SAMPLES_16K - len(win_16k), 0))
-    return win_8k, win_16k
+
+def select_active_2_5s_window(pcm_8k: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Select the highest-energy 2.5 s span for offline clips > 2.5 s (avoids trailing studio silence)."""
+    x = np.asarray(pcm_8k, dtype=np.float32)
+    if x.ndim == 2:
+        x = x[:, 0]
+    if x.ndim != 1:
+        x = x.reshape(-1)
+    if not np.all(np.isfinite(x)):
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+    if len(x) > WIN_SAMPLES_8K:
+        x64 = x.astype(np.float64)
+        csum = np.empty(len(x64) + 1, dtype=np.float64)
+        csum[0] = 0.0
+        np.cumsum(x64 * x64, out=csum[1:])
+        win_energy = csum[WIN_SAMPLES_8K:] - csum[:-WIN_SAMPLES_8K]
+        best_start = int(np.argmax(win_energy))
+        x = x[best_start : best_start + WIN_SAMPLES_8K]
+    return prepare_2_5s_window(x)
+
+
+def sanitize_headroom_8k(
+    pcm_8k: np.ndarray,
+    clip_limit: float = 0.98,
+    target_rms: float = 0.06,
+    comp_exp: float = 0.75,
+    min_gain: float = 0.20,
+    max_boost: float = 4.0,
+    silence_rms: float = 1e-4,
+) -> np.ndarray:
+    """ITU-T P.56-inspired soft telephony ALC normalizing cross-mic level shifts without destroying effort dynamics."""
+    x = np.asarray(pcm_8k, dtype=np.float32)
+    if len(x) == 0:
+        return x
+    peak = float(np.max(np.abs(x)))
+    if not math.isfinite(peak) or peak <= 1e-8:
+        return x
+    rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+    if rms <= silence_rms:
+        return (x * (clip_limit / peak)).astype(np.float32) if peak > clip_limit else x
+    gain = min(max_boost, max(min_gain, (target_rms / rms) ** comp_exp))
+    gain = min(gain, clip_limit / peak)
+    return (x * gain).astype(np.float32)
 
 
 def apply_telephony_bandpass_8k(pcm_8k: np.ndarray) -> np.ndarray:
     """Apply 300-3,400 Hz ITU narrowband telephony bandpass filter at 8 kHz."""
     return sig.sosfilt(_SOS_TELEPHONY_8K, np.asarray(pcm_8k, dtype=np.float32)).astype(np.float32)
+
+
+class CausalTelephonyBandpass8k:
+    """Stateful causal 300-3,400 Hz SOS bandpass filter with zero chunk-boundary transients."""
+
+    def __init__(self) -> None:
+        self._zi = sig.sosfilt_zi(_SOS_TELEPHONY_8K).astype(np.float32) * 0.0
+
+    def reset(self) -> None:
+        self._zi = sig.sosfilt_zi(_SOS_TELEPHONY_8K).astype(np.float32) * 0.0
+
+    def process(self, chunk_8k: np.ndarray) -> np.ndarray:
+        x = np.asarray(chunk_8k, dtype=np.float32).reshape(-1)
+        if len(x) == 0:
+            return x
+        y, self._zi = sig.sosfilt(_SOS_TELEPHONY_8K, x, zi=self._zi)
+        return y.astype(np.float32)
 
 
 def g711_ulaw_codec(pcm_8k: np.ndarray, mu: float = 255.0) -> np.ndarray:
@@ -105,8 +170,14 @@ class SobbingSafeVADTracker:
     ) -> None:
         self.sr = sr
         self.frame_len = int(sr * frame_ms / 1000.0)
-        self._noise_rms: float = energy_floor
+        self._energy_floor = float(energy_floor)
+        self._noise_rms: float = float(energy_floor)
         self._initialized: bool = False
+
+    def reset(self) -> None:
+        """Reset per-call noise-floor state (must be called between independent clips/calls)."""
+        self._noise_rms = self._energy_floor
+        self._initialized = False
 
     def analyze_window(self, win_8k: np.ndarray) -> VADMetrics:
         x = np.asarray(win_8k, dtype=np.float32)
@@ -115,12 +186,25 @@ class SobbingSafeVADTracker:
             return VADMetrics(0.0, 1.0, 20.0, 0.0, self._noise_rms)
 
         frames = x[: n_frames * self.frame_len].reshape(n_frames, self.frame_len)
-        rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+        # Exclude digital zero-padding frames (e.g. RingBuffer8k startup left-pad) so _noise_rms
+        # never locks to -80 dB (1e-4) and saturates snr_db at 45.0 dB on noisy 10 dB babble calls.
+        frame_peak = np.max(np.abs(frames), axis=1)
+        active_mask = frame_peak > 1e-6
+        if not np.any(active_mask):
+            return VADMetrics(0.0, 1.0, 20.0, 0.0, self._noise_rms)
 
-        # Zero-crossing rate + band-energy proxy for soft speech probability [0, 1]
+        rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
         zcr = np.mean(np.abs(np.diff(np.signbit(frames), axis=1)), axis=1)
-        if not self._initialized:
-            self._noise_rms = float(max(np.percentile(rms, 10), 1e-4))
+        act_rms = rms[active_mask]
+
+        if not self._initialized and float(np.max(act_rms)) > 2e-4:
+            p10_init = float(np.percentile(act_rms, 10))
+            p90_init = float(np.percentile(act_rms, 90))
+            # Guard constant-amplitude synthetic test tones (where p10 ~= p90)
+            if p10_init <= 0.75 * p90_init:
+                self._noise_rms = float(max(p10_init, self._energy_floor))
+            else:
+                self._noise_rms = float(max(self._noise_rms, self._energy_floor))
             self._initialized = True
 
         ratio = rms / max(self._noise_rms, 1e-5)
@@ -128,13 +212,19 @@ class SobbingSafeVADTracker:
         speech_prob = 1.0 / (1.0 + np.exp(-2.2 * (np.log1p(np.maximum(ratio - 1.5, 0.0)) - 0.55)))
         speech_prob = np.where((zcr > 0.45) & (ratio < 2.2), speech_prob * 0.25, speech_prob)
 
-        # Update background noise floor STRICTLY on pure background frames (prob < 0.05)
-        bg_mask = speech_prob < 0.05
+        # Update background noise floor STRICTLY on non-padded pure background frames (prob < 0.05),
+        # with modulation-guarded minimum-statistics upward recovery if channel noise floor rises.
+        bg_mask = (speech_prob < 0.05) & active_mask
         if np.any(bg_mask):
             bg_est = float(np.percentile(rms[bg_mask], 25))
             self._noise_rms = float(max(0.92 * self._noise_rms + 0.08 * bg_est, 1e-5))
+        elif len(act_rms) >= 8:
+            p10_act = float(np.percentile(act_rms, 10))
+            p90_act = float(np.percentile(act_rms, 90))
+            if p10_act > 1.5 * self._noise_rms and p10_act <= 0.75 * p90_act:
+                self._noise_rms = float(max(0.75 * self._noise_rms + 0.25 * p10_act, 1e-5))
 
-        voiced_mask = speech_prob >= 0.50
+        voiced_mask = (speech_prob >= 0.50) & active_mask
         voiced_ratio = float(np.mean(voiced_mask))
 
         # Compute internal pause ratio between first and last voiced frame
@@ -180,6 +270,21 @@ class RingBuffer8k:
     def get_window(self) -> tuple[np.ndarray, np.ndarray]:
         return prepare_2_5s_window(self._buf)
 
+    def get_window_8k(self) -> np.ndarray:
+        return prepare_2_5s_window_8k(self._buf)
+
+    def get_active_filled_8k(self) -> np.ndarray:
+        """Return only the populated tail samples during cold-start (< 2.5 s) without zero-padding."""
+        if self._filled <= 0:
+            return np.zeros(0, dtype=np.float32)
+        if self._filled >= len(self._buf):
+            return self._buf.copy()
+        return self._buf[-self._filled :].copy()
+
+    @property
+    def is_warmed_up(self) -> bool:
+        return self._filled >= SR_8K
+
     def flush(self) -> None:
         """Immediately zero RAM audio on mid-call DPDP consent withdrawal."""
         self._buf.fill(0.0)
@@ -187,55 +292,110 @@ class RingBuffer8k:
 
 
 def _build_mel_filterbank_8k(
-    n_fft: int = 256,
+    n_fft: int = 512,
     n_mels: int = 64,
     sr: int = SR_8K,
     fmin: float = 200.0,
     fmax: float = 3800.0,
 ) -> np.ndarray:
-    """Triangular Mel filterbank natively matched to 8 kHz telephony bandwidth."""
+    """Continuous-Hz Slaney-normalized triangular Mel filterbank for 8 kHz telephony (zero dead bins)."""
     def _hz_to_mel(hz: np.ndarray) -> np.ndarray:
         return 2595.0 * np.log10(1.0 + hz / 700.0)
 
     def _mel_to_hz(mel: np.ndarray) -> np.ndarray:
         return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
 
-    mel_pts = np.linspace(_hz_to_mel(np.array([fmin]))[0], _hz_to_mel(np.array([fmax]))[0], n_mels + 2)
+    mel_pts = np.linspace(
+        float(_hz_to_mel(np.array([fmin]))[0]),
+        float(_hz_to_mel(np.array([fmax]))[0]),
+        n_mels + 2,
+    )
     hz_pts = _mel_to_hz(mel_pts)
-    bins = np.floor((n_fft + 1) * hz_pts / sr).astype(int)
-    n_freqs = n_fft // 2 + 1
-    fb = np.zeros((n_mels, n_freqs), dtype=np.float32)
-    for m in range(1, n_mels + 1):
-        left, center, right = bins[m - 1], bins[m], bins[m + 1]
-        if center > left:
-            fb[m - 1, left:center] = (np.arange(left, center) - left) / float(center - left)
-        if right > center:
-            fb[m - 1, center:right] = (right - np.arange(center, right)) / float(right - center)
+    fft_freqs = np.linspace(0.0, sr / 2.0, n_fft // 2 + 1)
+    fb = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float32)
+
+    for m in range(n_mels):
+        left, center, right = float(hz_pts[m]), float(hz_pts[m + 1]), float(hz_pts[m + 2])
+        up = (fft_freqs - left) / max(center - left, 1e-6)
+        down = (right - fft_freqs) / max(right - center, 1e-6)
+        tri = np.maximum(0.0, np.minimum(up, down))
+        if float(np.sum(tri)) <= 1e-8:
+            nearest = int(np.argmin(np.abs(fft_freqs - center)))
+            tri[nearest] = 1.0
+        enorm = 2.0 / max(right - left, 1e-6)
+        fb[m] = (tri * enorm).astype(np.float32)
     return fb
 
 
-_MEL_FB_8K: np.ndarray = _build_mel_filterbank_8k()
+_MEL_FB_8K: np.ndarray = _build_mel_filterbank_8k(n_fft=512)
 
 
 def extract_logmel_8k(win_8k: np.ndarray) -> np.ndarray:
     """Pure-SciPy native 8 kHz Log-Mel Spectrogram [1, 64, 251] float32 (train/serve shared)."""
     x = np.asarray(win_8k, dtype=np.float32).reshape(-1)
     if len(x) != WIN_SAMPLES_8K:
-        x, _ = prepare_2_5s_window(x)
+        x = prepare_2_5s_window_8k(x)
     _, _, zxx = sig.stft(
         x,
         fs=float(SR_8K),
         window="hann",
         nperseg=256,
         noverlap=176,
-        nfft=256,
+        nfft=512,
         boundary="zeros",
         padded=True,
     )
-    power = (zxx.real * zxx.real + zxx.imag * zxx.imag).astype(np.float32)  # [129, 251]
-    mel = _MEL_FB_8K @ power  # [64, 251]
+    power = (zxx.real * zxx.real + zxx.imag * zxx.imag).astype(np.float32)  # [257, 251]
+    mel = _MEL_FB_8K @ power  # [64, 251], all 64 bands strictly active
     log_mel = np.log(np.maximum(mel, 1e-6)).astype(np.float32)
     mu = float(np.mean(log_mel))
     sd = float(max(np.std(log_mel), 1e-4))
     norm = np.clip((log_mel - mu) / sd, -4.0, 4.0)
     return norm[None, :, :].astype(np.float32)
+
+
+def _compute_temporal_delta(feat: np.ndarray, width: int = 2) -> np.ndarray:
+    """Weighted finite-difference temporal delta along time axis [F, T]."""
+    padded = np.pad(feat, ((0, 0), (width, width)), mode="edge")
+    denom = float(sum(k * k for k in range(1, width + 1)) * 2)
+    out = np.zeros_like(feat, dtype=np.float32)
+    for k in range(1, width + 1):
+        out += k * (padded[:, width + k : width + k + feat.shape[1]] - padded[:, width - k : width - k + feat.shape[1]])
+    return (out / denom).astype(np.float32)
+
+
+def extract_logmel_deltas_8k(win_8k: np.ndarray) -> np.ndarray:
+    """Native 8 kHz 3-channel [Log-Mel, Delta, Delta-Delta] with voiced-frame per-band CMVN [3, 64, 251]."""
+    x = np.asarray(win_8k, dtype=np.float32).reshape(-1)
+    if len(x) != WIN_SAMPLES_8K:
+        x = prepare_2_5s_window_8k(x)
+    _, _, zxx = sig.stft(
+        x,
+        fs=float(SR_8K),
+        window="hann",
+        nperseg=256,
+        noverlap=176,
+        nfft=512,
+        boundary="zeros",
+        padded=True,
+    )
+    power = (zxx.real * zxx.real + zxx.imag * zxx.imag).astype(np.float32)
+    mel = _MEL_FB_8K @ power
+    log_mel = np.log(np.maximum(mel, 1e-6)).astype(np.float32)
+
+    # Voiced/active frame mask for per-frequency-band CMVN (robust to AMR-NB tilt & silence padding)
+    frame_e = log_mel.mean(axis=0)
+    thr = max(float(np.percentile(frame_e, 25)), float(frame_e.max()) - 4.0)
+    active = frame_e > thr
+    if int(np.sum(active)) < 5:
+        active = np.ones(log_mel.shape[1], dtype=bool)
+
+    def _cmvn_band(m: np.ndarray) -> np.ndarray:
+        mu = m[:, active].mean(axis=1, keepdims=True)
+        sd = np.maximum(m[:, active].std(axis=1, keepdims=True), 1e-4)
+        return np.clip((m - mu) / sd, -4.0, 4.0).astype(np.float32)
+
+    ch0 = _cmvn_band(log_mel)
+    ch1 = _cmvn_band(_compute_temporal_delta(ch0, width=2))
+    ch2 = _cmvn_band(_compute_temporal_delta(ch1, width=2))
+    return np.stack([ch0, ch1, ch2], axis=0).astype(np.float32)
