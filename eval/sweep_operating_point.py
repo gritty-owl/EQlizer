@@ -1,10 +1,10 @@
 """Fast 1-Pass Recall-Constrained Validation Operating-Point Sweep for SafetyGate (constraints.md §10).
 
-Streams 24 validation crossfaded calls per class (50/50 clean+noisy G.711 A-law, unambiguous distress
-vs non-distress) ONCE through the real ONNX ensemble pipeline, caches 1 Hz WindowObservation traces,
-sweeps (tau_distress, tau_hi, k_hits, n_window) to maximize recall subject to FAR <= 12% (fixing the
-/n_val_per_cls denominator bug and removing the +Rs.35k Phase 1 QA constant from live routing), then
-evaluates the frozen operating point ONCE on `split == 'test'`.
+Streams 34 validation crossfaded calls per class (exact 2 calls x 17 unseen val speakers,
+50/50 clean+noisy G.711 A-law) ONCE through the real ONNX ensemble pipeline, caches 1 Hz
+WindowObservation traces, sweeps (tau_distress, tau_hi, k_hits, n_window) using Stage 1
+entropy guard (max_norm_entropy=0.90, entropy_abstain_floor=0.03) to maximize recall
+subject to FAR <= 12%, then evaluates the frozen operating point ONCE on `split == 'test'`.
 """
 from __future__ import annotations
 
@@ -98,7 +98,12 @@ def _collect_val_traces(manifest_csv: Path, models_dir: Path, n_calls_per_class:
 def run_operating_point_sweep(root: Path, max_far_cap: float = 0.12) -> dict:
     manifest = root / "data" / "processed" / "manifest_frozen.csv"
     models = root / "models"
-    n_val_per_cls = 24
+    cfg_path = models / "ensemble_config.json"
+    ens_cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+    cal_floor = float(ens_cfg.get("stage1_calibrated_entropy_abstain_floor", 0.03))
+    cal_max_ent = float(ens_cfg.get("stage1_calibrated_max_norm_entropy", 0.90))
+
+    n_val_per_cls = 34
     total_exposure = 2 * n_val_per_cls
     traces = _collect_val_traces(manifest, models, n_calls_per_class=n_val_per_cls, clips_per_call=8)
 
@@ -115,7 +120,17 @@ def run_operating_point_sweep(root: Path, max_far_cap: float = 0.12) -> dict:
         tp, fp, prem_fp = 0, 0, 0
         q_min = max(tau, 0.25)
         for call_type, onset_sec, obs_seq in traces:
-            g = SafetyGate(cfg=GateConfig(tau_distress=tau, tau_hi=tau_hi, k_hits=k, n_window=n, quad_min_p_distress=q_min))
+            g = SafetyGate(
+                cfg=GateConfig(
+                    tau_distress=tau,
+                    tau_hi=tau_hi,
+                    k_hits=k,
+                    n_window=n,
+                    quad_min_p_distress=q_min,
+                    entropy_abstain_floor=cal_floor,
+                    max_norm_entropy=cal_max_ent,
+                )
+            )
             ctx = GateContext(call_id="SWEEP", borrower_token="SPK_SWEEP")
             first_dis_t: float | None = None
             first_other_lock = False
@@ -147,7 +162,7 @@ def run_operating_point_sweep(root: Path, max_far_cap: float = 0.12) -> dict:
         roi = compute_bfsi_roi_economics(
             recall=rec,
             call_far=combined_far,
-            false_freeze_slippage_cost_inr=250.0,
+            false_freeze_slippage_cost_inr=0.0,
         )
         entry = {
             "tau": tau,
@@ -155,6 +170,8 @@ def run_operating_point_sweep(root: Path, max_far_cap: float = 0.12) -> dict:
             "k": k,
             "n": n,
             "quad_min_p_distress": round(q_min, 4),
+            "entropy_abstain_floor": cal_floor,
+            "max_norm_entropy": cal_max_ent,
             "val_recall": round(rec, 4),
             "val_far": round(non_dis_far, 4),
             "val_premature_fp_rate": round(prem_rate, 4),
@@ -209,32 +226,59 @@ def run_operating_point_sweep(root: Path, max_far_cap: float = 0.12) -> dict:
         quad_min_p_distress=float(best_cfg["quad_min_p_distress"]),
     )
     comb_test_far = float(test_res["combined_non_distress_exposure_far"])
+    full_test_far = float(test_res["call_level_false_handoff_rate"])
+    rec_test = float(test_res["call_level_distress_recall"])
     test_roi_0 = compute_bfsi_roi_economics(
-        recall=test_res["call_level_distress_recall"],
+        recall=rec_test,
         call_far=comb_test_far,
         false_freeze_slippage_cost_inr=0.0,
     )
     test_roi_250 = compute_bfsi_roi_economics(
-        recall=test_res["call_level_distress_recall"],
+        recall=rec_test,
         call_far=comb_test_far,
         false_freeze_slippage_cost_inr=250.0,
     )
     test_roi_500 = compute_bfsi_roi_economics(
-        recall=test_res["call_level_distress_recall"],
+        recall=rec_test,
         call_far=comb_test_far,
         false_freeze_slippage_cost_inr=500.0,
     )
+    full_roi_0 = compute_bfsi_roi_economics(
+        recall=rec_test,
+        call_far=full_test_far,
+        false_freeze_slippage_cost_inr=0.0,
+    )
+    full_roi_250 = compute_bfsi_roi_economics(
+        recall=rec_test,
+        call_far=full_test_far,
+        false_freeze_slippage_cost_inr=250.0,
+    )
+    full_roi_500 = compute_bfsi_roi_economics(
+        recall=rec_test,
+        call_far=full_test_far,
+        false_freeze_slippage_cost_inr=500.0,
+    )
+    be_far_pct = round(min(100.0, 100.0 * test_roi_0["true_catches"] * (0.10 * 20000.0 - 48.0) / (9850.0 * 48.0)), 2)
+    test_res["prevalence_assumption"] = 0.015
+    test_res["break_even_far_at_zero_slippage_pct"] = be_far_pct
     test_res["held_out_bfsi_roi_10k"] = test_roi_0
+    test_res["held_out_bfsi_roi_full_call_far_10k"] = full_roi_0
     test_res["held_out_bfsi_roi_slippage_sensitivity_10k"] = {
         "slippage_0_inr": test_roi_0["phase2_3_distress_routing_net_value_inr"],
         "slippage_250_inr": test_roi_250["phase2_3_distress_routing_net_value_inr"],
         "slippage_500_inr": test_roi_500["phase2_3_distress_routing_net_value_inr"],
+        "full_call_far_slippage_0_inr": full_roi_0["phase2_3_distress_routing_net_value_inr"],
+        "full_call_far_slippage_250_inr": full_roi_250["phase2_3_distress_routing_net_value_inr"],
+        "full_call_far_slippage_500_inr": full_roi_500["phase2_3_distress_routing_net_value_inr"],
         "phase1_batch_qa_savings_inr": test_roi_0["phase1_batch_qa_savings_inr"],
     }
 
     out = {
         "selection_objective": selection_mode,
         "deployed_tau_distress": float(best_cfg["tau"]),
+        "entropy_abstain_floor": cal_floor,
+        "max_norm_entropy": cal_max_ent,
+        "n_val_calls_per_class": n_val_per_cls,
         "val_sweep_top5": top5,
         "selected_val_operating_point": best_cfg,
         "held_out_test_result": test_res,

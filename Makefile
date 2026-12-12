@@ -1,21 +1,21 @@
-.PHONY: test mutate parity demo reproduce
+.PHONY: test mutate parity demo demo-cached reproduce
 
-PYTHON := .venv/Scripts/python.exe
+PYTHON ?= $(if $(wildcard .venv/Scripts/python.exe),.venv/Scripts/python.exe,python3)
 
 test:
-	$(PYTHON) -m pytest tests/ -v
+	PYTHONPATH=. $(PYTHON) -m pytest tests/ -v
 
 mutate:
-	$(PYTHON) tests/mutate_gate.py
+	PYTHONPATH=. $(PYTHON) tests/mutate_gate.py
 
 parity:
-	$(PYTHON) -m pytest tests/test_train_serve_parity.py -v
+	PYTHONPATH=. $(PYTHON) -m pytest tests/test_train_serve_parity.py -v
 
 demo:
-	$(PYTHON) -m streamlit run demo/app.py
+	PYTHONPATH=. $(PYTHON) -m streamlit run demo/app.py
 
 demo-cached:
-	$(PYTHON) -m streamlit run demo/app.py -- --cached
+	PYTHONPATH=. $(PYTHON) -m streamlit run demo/app.py -- --cached
 
 reproduce:
-	$(PYTHON) eval/reproduce_all.py
+	PYTHONPATH=. $(PYTHON) eval/reproduce_all.py

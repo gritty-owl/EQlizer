@@ -375,6 +375,32 @@ def test_p3_histgbdt_onnx_parity_and_ensemble_blending(tmp_path) -> None:
     assert float(np.max(np.abs(exp_p - np.array(p_ox)))) < 1e-4
     assert abs(exp_b - bd_ox) < 1e-4
 
+    # Stage-1 runtime linear blend + gbdt5_runtime_temp_scale parity check
+    t_scale = 0.7664
+    (tmp_path / "ensemble_config.json").write_text(
+        json.dumps(
+            {
+                "w_gbdt_cls": 0.40,
+                "w_gbdt_bin": 0.50,
+                "blend_mode": "linear",
+                "bin_blend_mode": "linear",
+                "gbdt5_runtime_temp_scale": t_scale,
+            }
+        ),
+        encoding="utf-8",
+    )
+    pred_lin = OnnxDualBranchPredictor(db_path, n_threads=2)
+    lp_g5 = np.log(np.clip(p_g5, 1e-9, 1.0)) * t_scale
+    lp_g5 -= lp_g5.max()
+    p_g5_scaled = np.exp(lp_g5)
+    p_g5_scaled /= p_g5_scaled.sum()
+    exp_p_lin = 0.60 * p_nn.numpy()[0].astype(np.float64) + 0.40 * p_g5_scaled
+    exp_p_lin /= exp_p_lin.sum()
+    exp_b_lin = 0.50 * float(bd_nn.numpy()[0, 0]) + 0.50 * p_g2
+    _, _, p_ox_lin, bd_ox_lin = pred_lin.predict(w8, w16, feat)
+    assert float(np.max(np.abs(exp_p_lin - np.array(p_ox_lin)))) < 1e-4
+    assert abs(exp_b_lin - bd_ox_lin) < 1e-4
+
 
 def test_p3_wilson_ci_and_separated_roi_and_severity() -> None:
     """Verify Wilson 95% CIs, separated Phase 1 vs Phase 2/3 ROI, and R-UNCERTAIN-AUDIO severity ordering."""

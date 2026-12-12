@@ -22,7 +22,7 @@ from eval.metrics import (
 )
 from runtime.audio_dsp import SR_8K, select_active_2_5s_window
 from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
-from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser, transform_speaker_corpus
+from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from train.run_tier0_pipeline import _degrade_8k, _load_wav_8k
 
@@ -81,20 +81,22 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
     dummy_w8 = np.zeros(20_000, dtype=np.float32)
     dummy_w16 = np.zeros(40_000, dtype=np.float32)
 
-    # Precompute speaker-trajectory normaliser features on test split for realistic streaming alignment
+    # Independent per-clip cold-start normalisation (eliminates cross-clip EWMA carryover across unrelated test clips)
     if cache_aligned:
         te_raw_X = np.stack([cached_X[c_i] for c_i, _ in te_pairs], axis=0)
-        te_spks = np.array([r["speaker_id"] for _, r in te_pairs])
-        te_X_traj = transform_speaker_corpus(te_raw_X, te_spks, priors, simulate_call_resets=False, seed=42)
+        te_X_cold = np.stack(
+            [PriorClampedNormaliser(priors).transform(x, is_voiced=True) for x in te_raw_X],
+            axis=0,
+        )
     else:
-        te_X_traj = None
+        te_X_cold = None
 
     y_cls, y_a, y_v, y_bin, p_cls, p_probs, p_a, p_v, p_dis = [], [], [], [], [], [], [], [], []
     spks, genders, ages, corpora = [], [], [], []
 
     for pos, (c_i, r) in enumerate(te_pairs):
-        if cache_aligned and te_X_traj is not None:
-            n93 = te_X_traj[pos]
+        if cache_aligned and te_X_cold is not None:
+            n93 = te_X_cold[pos]
             if use_db:
                 out = pred.predict_from_features(n93, cached_M[c_i])
             else:
@@ -223,6 +225,7 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
     en_gender_summary = _summarize_group(genders_a, subset_mask=en_mask if np.any(en_mask) else None)
     report: dict = {
         "model_used": model_label,
+        "normaliser_mode": "per_clip_cold_start_zero_cross_clip_leakage",
         "deployed_tau_distress": round(deployed_tau, 4),
         "gender": en_gender_summary,
         "age_band": _summarize_group(ages_a, subset_mask=en_mask if np.any(en_mask) else None),

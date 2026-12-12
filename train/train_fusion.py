@@ -371,25 +371,6 @@ def _smooth_temp(raw_t: torch.Tensor, t_min: float = 0.2, t_max: float = 5.0) ->
     return t_min + (t_max - t_min) * torch.sigmoid(raw_t)
 
 
-def fit_temperature_scaling(val_logits: torch.Tensor, val_targets: torch.Tensor) -> float:
-    """Optimize scalar temperature T in (0.2, 5.0) on validation speakers via smooth NLL minimization."""
-    logits_cpu = val_logits.detach().cpu().float()
-    targets_cpu = val_targets.detach().cpu().long()
-    init_raw = math.log((1.0 - 0.2) / (5.0 - 1.0))  # exact T = 1.0 initialization
-    raw_t = nn.Parameter(torch.tensor([init_raw], dtype=torch.float32))
-    opt = torch.optim.LBFGS([raw_t], lr=0.25, max_iter=60, line_search_fn="strong_wolfe")
-
-    def _closure():
-        opt.zero_grad()
-        t = _smooth_temp(raw_t)
-        loss = F.cross_entropy(logits_cpu / t, targets_cpu) + 1e-3 * ((t - 1.0) ** 2).squeeze()
-        loss.backward()
-        return loss
-
-    opt.step(_closure)
-    return float(_smooth_temp(raw_t).detach().item())
-
-
 def apply_calibration_to_head(
     model: nn.Module,
     val_logits: torch.Tensor,

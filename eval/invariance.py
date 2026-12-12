@@ -217,12 +217,17 @@ def run_grl_bottleneck_ablation(
     ex_with = max(with_grl_acc - chance, 0.0)
     return {
         "bottleneck_dim": 128,
+        "ablation_architecture": "Tier0EGemapsMLP_128d_bottleneck",
         "chance_accuracy": round(chance, 4),
         "no_grl_lambda0_probe_accuracy": round(no_grl_acc, 4),
         "with_grl_probe_accuracy": round(with_grl_acc, 4),
         "bottleneck_excess_leakage_reduction_pct": round(100.0 * (1.0 - ex_with / ex_no), 2),
         "no_grl_test_uar": round(no_grl_uar, 4),
         "with_grl_test_uar": round(with_grl_uar, 4),
+        "note": (
+            "Controlled lambda=0 vs lambda=0.35 GRL ablation on the standalone Tier-0 128-d neural "
+            "bottleneck; the promoted runtime ensemble combines Dual-Branch NN with HistGBDT ONNX heads."
+        ),
     }
 
 
@@ -245,16 +250,18 @@ def run_invariance_suite(
     priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
     dual_path = models_dir / "dual_branch_fp32.onnx"
+    tier0_path = models_dir / "tier0_egemaps_fp32.onnx"
     pred = (
         OnnxDualBranchPredictor(dual_path, n_threads=2)
         if dual_path.exists()
-        else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
+        else OnnxTier0Predictor(tier0_path, n_threads=2)
     )
+    tier0_pred = OnnxTier0Predictor(tier0_path, n_threads=2) if (dual_path.exists() and tier0_path.exists()) else None
     ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
     rng = np.random.default_rng(777)
 
     # 1. Matched-text ablation + 2. Time-reversed stability on speaker-stratified held-out test clips
-    y_true, y_pred_eq, sents_te = [], [], []
+    y_true, y_pred_eq, y_pred_tier0, sents_te = [], [], [], []
     a_fwd, a_rev = [], []
     te_raw_93_list = []
     te_probs_list = []
@@ -274,6 +281,11 @@ def run_invariance_suite(
         af, vf, pf = out_f[0], out_f[1], out_f[2]
         out_r = pred.predict(w8_rev, w16_rev, n_rev)
         ar = out_r[0]
+        if tier0_pred is not None:
+            t0_out = tier0_pred.predict(w8_fwd, w16_fwd, n_fwd)
+            y_pred_tier0.append(int(np.argmax(t0_out[2])))
+        else:
+            y_pred_tier0.append(int(np.argmax(pf)))
 
         y_true.append(int(r["state_idx"]))
         y_pred_eq.append(int(np.argmax(pf)))
@@ -285,9 +297,11 @@ def run_invariance_suite(
 
     y_true_arr = np.array(y_true, dtype=np.int64)
     y_pred_arr = np.array(y_pred_eq, dtype=np.int64)
+    y_pred_t0_arr = np.array(y_pred_tier0, dtype=np.int64)
     sents_te_arr = np.array(sents_te, dtype=np.int64)
 
     eq_uar, _ = unweighted_average_recall(y_true_arr, y_pred_arr, n_classes=5)
+    tier0_uar, _ = unweighted_average_recall(y_true_arr, y_pred_t0_arr, n_classes=5)
 
     # Text-only upper bound on matched-text corpus: maps each sentence_id to its train majority class
     tr_sents = np.array([int(r["sentence_id"]) for r in tr_rows], dtype=np.int64)
@@ -344,7 +358,7 @@ def run_invariance_suite(
         "matched_text_ablation": {
             "text_only_baseline_uar": round(text_uar, 4),
             "eqlizer_promoted_uar": round(eq_uar, 4),
-            "eqlizer_tier0_uar": round(eq_uar, 4),
+            "eqlizer_tier0_uar": round(tier0_uar, 4),
             "uar_gain_over_text": round(eq_uar - text_uar, 4),
         },
         "time_reversed_stability": {

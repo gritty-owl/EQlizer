@@ -845,6 +845,10 @@ def main() -> None:
         "gbdt_bin_platt_bias": round(bd_gb, 4),
         "gbdt5_onnx": gbdt5_onnx.relative_to(root).as_posix(),
         "gbdt_bin_onnx": gbdt_bin_onnx.relative_to(root).as_posix(),
+        "blend_mode": "log_poe",
+        "bin_blend_mode": "log_poe",
+        "gbdt5_runtime_temp_scale": 1.0,
+        "gbdt5_dropped_abs_loudness_cols": list(abs_loud_cols),
     }
     (models_dir / "ensemble_config.json").write_text(json.dumps(ens_cfg, indent=2), encoding="utf-8")
     print("Ensemble config (val-selected):", json.dumps(ens_cfg, indent=2))
@@ -860,13 +864,13 @@ def main() -> None:
     p_db_te_c = _softmax_np(te_lg_c.numpy(), float(db_model.temperature.item()))
     pb_db_te_t = torch.sigmoid(te_bn_t / db_model.distress_temp + db_model.distress_bias).numpy().reshape(-1)
 
-    p_gb_te_t = _softmax_np(hgb5.decision_function(X_traj[en_te]), hgb5_temp)
-    p_gb_te_c = _softmax_np(hgb5.decision_function(X_cold[en_te]), hgb5_temp)
+    p_gb_te_t = _softmax_np(hgb5.decision_function(X_traj_m[en_te]), hgb5_temp)
+    p_gb_te_c = _softmax_np(hgb5.decision_function(X_cold_m[en_te]), hgb5_temp)
     pb_gb_te_t = 1.0 / (1.0 + np.exp(-np.clip(hgb_bin.decision_function(X_traj[en_te]) / td_gb + bd_gb, -20.0, 20.0)))
 
-    p_ens_te_t = (1.0 - best_wc) * p_db_te_t + best_wc * p_gb_te_t
-    p_ens_te_c = (1.0 - best_wc) * p_db_te_c + best_wc * p_gb_te_c
-    pb_ens_te_t = (1.0 - best_wb) * pb_db_te_t + best_wb * pb_gb_te_t
+    p_ens_te_t = _poe_cls(p_db_te_t, p_gb_te_t, best_wc)
+    p_ens_te_c = _poe_cls(p_db_te_c, p_gb_te_c, best_wc)
+    pb_ens_te_t = _poe_bin(pb_db_te_t, pb_gb_te_t, best_wb)
 
     db_av = te_av_t.numpy()
     ens_cls_t = p_ens_te_t.argmax(-1)
@@ -881,13 +885,13 @@ def main() -> None:
     ens_auroc = float(roc_auc_score(db_gt_bin, pb_ens_te_t))
     _, ens_lo, ens_hi = speaker_bootstrap_ci(y_cls[en_te], ens_cls_t, spks[en_te], lambda yt, yp: unweighted_average_recall(yt, yp, 5)[0], n_boot=500)
 
-    # IITKGP-SEHSC test (using calibrated ensemble probabilities!)
+    # IITKGP-SEHSC test (using calibrated log-PoE ensemble probabilities!)
     p_db_hi_c = _softmax_np(hi_lg_c.numpy(), float(db_model.temperature.item()))
     pb_db_hi_c = torch.sigmoid(hi_bn_c / db_model.distress_temp + db_model.distress_bias).numpy().reshape(-1)
-    p_gb_hi_c = _softmax_np(hgb5.decision_function(X_cold[hi_te]), hgb5_temp)
+    p_gb_hi_c = _softmax_np(hgb5.decision_function(X_cold_m[hi_te]), hgb5_temp)
     pb_gb_hi_c = 1.0 / (1.0 + np.exp(-np.clip(hgb_bin.decision_function(X_cold[hi_te]) / td_gb + bd_gb, -20.0, 20.0)))
-    p_ens_hi_c = (1.0 - best_wc) * p_db_hi_c + best_wc * p_gb_hi_c
-    pb_ens_hi_c = (1.0 - best_wb) * pb_db_hi_c + best_wb * pb_gb_hi_c
+    p_ens_hi_c = _poe_cls(p_db_hi_c, p_gb_hi_c, best_wc)
+    pb_ens_hi_c = _poe_bin(pb_db_hi_c, pb_gb_hi_c, best_wb)
 
     ens_hi_uar4 = _hi_4class_uar(p_ens_hi_c, y_cls[hi_te])
     ens_hi_auroc = float(roc_auc_score(hi_gt_te, pb_ens_hi_c[hi_valid_te]))
@@ -897,6 +901,8 @@ def main() -> None:
     ens_hi_ns_auroc = float(roc_auc_score(hi_ns_y_te, pb_ens_hi_c[hi_ns_te]))
     hi_neu_te = raw_emos[hi_te] == "neutral"
     ens_hi_neu_dis = float(np.mean(p_ens_hi_c[hi_neu_te].argmax(-1) == 4))
+    ens_hi_neu_calm = float(np.mean(p_ens_hi_c[hi_neu_te].argmax(-1) == 0))
+    ens_hi_neu_ang = float(np.mean(p_ens_hi_c[hi_neu_te].argmax(-1) == 2))
 
     db_json_path = eval_dir / "dual_branch_results.json"
     old_lat = json.loads(db_json_path.read_text(encoding="utf-8")).get("latency_cpu_ms", {}) if db_json_path.exists() else {}
@@ -923,6 +929,8 @@ def main() -> None:
             "binary_distress_pr_auc": round(ens_hi_prauc, 4),
             "sad_vs_neutral_auroc": round(ens_hi_ns_auroc, 4),
             "neutral_to_distressed_rate": round(ens_hi_neu_dis, 4),
+            "neutral_to_calm_rate": round(ens_hi_neu_calm, 4),
+            "neutral_to_angry_rate": round(ens_hi_neu_ang, 4),
         },
         "latency_cpu_ms": old_lat,
     }

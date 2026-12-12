@@ -25,6 +25,29 @@ QueueTier = Literal[
     "TIER2_TECH_FALLBACK",
 ]
 LoanType = Literal["general_recovery", "microfinance_loan"]
+CrmStageCode = Literal[
+    "STAGE_COOLING_OFF_AND_HARDSHIP_TICKET",
+    "STAGE_PRIORITY_HARDSHIP_CALLBACK",
+    "STAGE_SAME_DAY_HARDSHIP_SPECIALIST_REVIEW",
+    "STAGE_POST_THRESHOLD_HARDSHIP_REVIEW",
+    "STAGE_EXISTING_LOCK_SPECIALIST_ROUTING",
+    "SURFACE_POLICY_APPROVED_HARDSHIP_OPTIONS",
+    "LOG_HARDSHIP_REQUEST_FOR_CREDIT_REVIEW",
+    "STAGE_SUPERVISOR_WARM_TRANSFER",
+    "STAGE_CALL_HANDOFF_RETRY_CLEARER_LINE",
+    "STAGE_TECH_FALLBACK_HUMAN_HANDOFF",
+]
+LockMode = Literal[
+    "SOFT_BOT_SUPPRESSION",
+    "CONFIRMED_HARD_COOLOFF",
+    "CONFIRMED_SAME_DAY_REVIEW",
+    "CONFIRMED_POST_THRESHOLD_REVIEW",
+]
+DeliveryState = Literal["CONFIRMED_LOCAL"]
+
+
+class IdempotencyConflictError(ValueError):
+    """Raised when an idempotency key is replayed with a mismatched business-intent hash."""
 
 STATE_NAMES: tuple[str, ...] = (
     "calm_cooperative",
@@ -83,6 +106,26 @@ class WindowObservation:
 
 
 @dataclass(frozen=True)
+class StagedCrmSpec:
+    """Immutable CRM routing & lock-lifecycle contract resolved once at stage time."""
+
+    policy_version: str
+    code: CrmStageCode
+    endpoint: str
+    queue_tier: QueueTier
+    trigger_reason: str
+    dpd_days: int
+    hardship_eligible: bool
+    soft_lock_ttl_sec: float | None
+    confirmed_lock_ttl_sec: float | None
+    confirmed_lock_mode: LockMode | None
+    cool_off_days: int | None
+    callback_sla_hours: float | None
+    policy_eligibility_check_required: bool
+    prior_lock_id: int | None = None
+
+
+@dataclass(frozen=True)
 class GateDecision:
     """Deterministic action & audit record emitted by SafetyGate."""
 
@@ -96,3 +139,5 @@ class GateDecision:
     clarification_cue: str | None = None
     policy_eligibility_check_required: bool = False
     deescalation_windows_active: int = 0
+    crm_spec: StagedCrmSpec | None = None
+    lock_transition_triggered: bool = False

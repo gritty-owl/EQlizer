@@ -24,7 +24,7 @@ from runtime.audit_store import DPDPAuditStore
 from runtime.dispatcher import ActionDispatcher
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.policy_engine import SafetyGate
-from runtime.schemas import ConsentFlags, GateContext, WindowObservation
+from runtime.schemas import GateContext, WindowObservation
 
 
 def test_prepare_window_and_codecs_and_ring_flush() -> None:
@@ -110,25 +110,41 @@ def test_sqlite_cross_call_lock_erase_and_dispatcher(tmp_path) -> None:
     store.log_decision(ctx_a, dec_u, legal_hold=False)
     assert store.is_account_locked("SPK_01") is False
     dismiss_res = disp.dismiss_false_latch(ctx_a, dec_u, "Noisy bus background")
-    assert dismiss_res["cleared_uncertainty_hold"] is True
+    assert dismiss_res["cleared_uncertainty_hold"] is False
+    assert dismiss_res["in_call_latch_immutable"] is True
+    assert dismiss_res["uncertainty_qa_flagged"] is True
 
-    # 2. R-DISTRESS persists across DB reopen / new SafetyGate
+    # 2. R-DISTRESS persists across DB reopen / new SafetyGate as SOFT_BOT_SUPPRESSION
     g_dis = SafetyGate()
     obs_d = WindowObservation(2.0, 0.8, 0.1, 15.0, 0.7, -0.8, (0.0, 0.0, 0.0, 0.0, 1.0))
     g_dis.decide(obs_d, ctx_b)
     dec_d = g_dis.decide(obs_d, ctx_b)
     store.log_decision(ctx_b, dec_d, legal_hold=True)
+    active_soft = store.get_active_lock("SPK_02")
+    assert active_soft is not None and active_soft["lock_mode"] == "SOFT_BOT_SUPPRESSION"
+    # Confirming the distress decision upgrades SOFT_BOT_SUPPRESSION -> CONFIRMED_HARD_COOLOFF
+    crm_first = disp.confirm_crm_action(ctx_b, dec_d, agent_id="AGT-1")
+    assert crm_first["endpoint"] == "POST /specialists/priority-hardship-callback"
+    assert crm_first["delivery_state"] == "CONFIRMED_LOCAL"
+    assert crm_first["replayed"] is False
+    active_hard = store.get_active_lock("SPK_02")
+    assert active_hard is not None and active_hard["lock_mode"] == "CONFIRMED_HARD_COOLOFF"
     store.close()
 
     store2 = DPDPAuditStore(db)
     assert store2.is_account_locked("SPK_02") is True
-    # Re-dial starts pre-latched!
-    g_redial = SafetyGate(account_locked=store2.is_account_locked("SPK_02"))
+    prior_lock = store2.get_active_lock("SPK_02")
+    assert prior_lock is not None
+    # Re-dial starts pre-latched and routes via R-ACCOUNT-LOCK (no lock renewal or ticket duplication)
+    g_redial = SafetyGate(
+        account_locked=True,
+        prior_lock_reason=prior_lock["reason_code"],
+        prior_lock_id=prior_lock["id"],
+    )
     d_redial = g_redial.decide(WindowObservation(0.0, 0.0, 1.0, 20.0, 0.0, 0.5, (0.9, 0.025, 0.025, 0.025, 0.025)), ctx_b)
-    assert d_redial.reason_codes == ("R-ACCOUNT-LOCK",)
-    # DPD 88 routes to 24h specialist callback (NOT 7-day freeze)
+    assert d_redial.reason_codes == ("R-ACCOUNT-LOCK", "R-DISTRESS")
     crm_ev = ActionDispatcher(store2).confirm_crm_action(ctx_b, d_redial, agent_id="AGT-9")
-    assert crm_ev["endpoint"] == "POST /specialists/24h-hardship-callback"
+    assert crm_ev["endpoint"] == "POST /specialists/route-existing-protected-account"
 
     # /erase deletes C1 (no legal_hold) and retains C2 (legal_hold=True)
     assert store2.erase_call("C1") == {"deleted_rows": 1, "retained_legal_hold": 0}
@@ -136,7 +152,7 @@ def test_sqlite_cross_call_lock_erase_and_dispatcher(tmp_path) -> None:
     assert store2.supervisor_resolve_lock("SPK_02", supervisor_id="SUP-1") is True
     assert store2.is_account_locked("SPK_02") is False
 
-    # 3. P0 REGRESSION: Repeat distress AFTER supervisor resolution MUST re-lock cleanly (no INSERT OR IGNORE bug!)
+    # 3. P0 REGRESSION: Repeat distress AFTER supervisor resolution MUST re-lock cleanly on a NEW call_id
     ctx_b_repeat = GateContext(call_id="C3-REPEAT", borrower_token="SPK_02", dpd_bucket=45)
     g_dis2 = SafetyGate()
     g_dis2.decide(obs_d, ctx_b_repeat)
@@ -148,7 +164,7 @@ def test_sqlite_cross_call_lock_erase_and_dispatcher(tmp_path) -> None:
     # Lock expires automatically past TTL
     assert store2.is_account_locked("SPK_02", now_ts=active["expires_ts_utc"] + 1.0) is False
 
-    # 4. P0 REGRESSION: ActionDispatcher routes R-HARDSHIP, R-DEESCALATION-FAILED, R-CORRUPT-STATE, & DPD>90 accurately
+    # 4. P0 REGRESSION: ActionDispatcher routes R-HARDSHIP & fresh R-DISTRESS DPD>90 accurately
     disp2 = ActionDispatcher(store2)
     d_hard_ok = SafetyGate().decide(
         WindowObservation(1.0, 0.8, 0.1, 15.0, -0.2, -0.3, (0.2, 0.05, 0.05, 0.65, 0.05)),
@@ -172,16 +188,12 @@ def test_sqlite_cross_call_lock_erase_and_dispatcher(tmp_path) -> None:
     )
     assert ev_h_no["endpoint"] == "POST /crm/log-hardship-credit-review"
 
-    d_npa = SafetyGate(account_locked=True).decide(
-        WindowObservation(1.0, 0.0, 1.0, 15.0, 0.0, 0.0, (0.9, 0.025, 0.025, 0.025, 0.025)),
-        GateContext(call_id="C-NPA", borrower_token="SPK_NPA", dpd_bucket=105),
-    )
-    ev_npa = disp2.confirm_crm_action(
-        GateContext(call_id="C-NPA", borrower_token="SPK_NPA", dpd_bucket=105),
-        d_npa,
-        agent_id="AGT-1",
-    )
-    assert ev_npa["endpoint"] == "POST /specialists/npa-hardship-review"
+    ctx_npa = GateContext(call_id="C-NPA", borrower_token="SPK_NPA", dpd_bucket=105)
+    g_npa = SafetyGate()
+    g_npa.decide(obs_d, ctx_npa)
+    d_npa = g_npa.decide(obs_d, ctx_npa)
+    ev_npa = disp2.confirm_crm_action(ctx_npa, d_npa, agent_id="AGT-1")
+    assert ev_npa["endpoint"] == "POST /specialists/post-threshold-hardship-review"
     assert len(store2.get_confirmed_crm_events(limit=10)) >= 4
 
     # Data Principal erasure removes non-held borrower records cleanly

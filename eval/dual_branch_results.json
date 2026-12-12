@@ -87,9 +87,9 @@
     "neutral_to_angry_rate": 0.3083
   },
   "latency_cpu_ms": {
-    "full_end_to_end_p50": 35.76,
-    "full_end_to_end_p95": 38.93,
-    "full_end_to_end_max": 44.68,
-    "est_concurrent_calls_64core": 626
+    "full_end_to_end_p50": 35.23,
+    "full_end_to_end_p95": 37.86,
+    "full_end_to_end_max": 41.33,
+    "est_concurrent_calls_64core": 644
   }
 }

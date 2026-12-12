@@ -1,4 +1,4 @@
-"""Speaker-Independent Frozen Dataset Splits & Label Mapping (#D-01, #D-07) for EQlizer v3.1.
+"""Speaker-Independent Frozen Dataset Splits & Label Mapping (#D-01, #D-07) for EQlizer v3.3.
 
 Supports:
 - RAVDESS (24 actors, 1,440 speech clips; 2 fixed English sentences)
@@ -60,16 +60,16 @@ class ClipRecord:
     speaker_id: str
     gender: str
     age_band: str
-    split: str                  # "train" | "val" | "test"
+    split: str
     raw_emotion: str
     intensity_0_100: float
-    state_label: str            # one of STATE_NAMES
-    state_idx: int              # 0..4
-    arousal_proxy: float        # [-1, +1]
-    valence_proxy: float        # [-1, +1]
+    state_label: str
+    state_idx: int
+    arousal_proxy: float
+    valence_proxy: float
     sentence_id: int            # 0..11 for CREMA-D, 0..1 for RAVDESS, 0..14 for IITKGP-SEHSC, -1 if none
     is_fixed_sentence: int      # 1 if masked GRL eligible
-    language: str = "EN"        # "EN" | "HI"
+    language: str = "EN"
     supervision_mode: str = "fine_5class"
     binary_distress_target: float = 0.0
 
@@ -148,7 +148,7 @@ def build_ravdess_records(ravdess_root: str | Path) -> list[ClipRecord]:
 
         gender = "male" if (actor_num % 2 == 1) else "female"
         a_proxy, v_proxy = _scale_circumplex(raw_emo, intensity)
-        sent_id = int(stmt_code) - 1  # 0 or 1
+        sent_id = int(stmt_code) - 1
 
         records.append(
             ClipRecord(

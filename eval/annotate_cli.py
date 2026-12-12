@@ -69,6 +69,61 @@ def _ordered_wavs(audio_dir: Path, rater_id: str, seed: int = 42) -> list[Path]:
     return wavs
 
 
+def is_flagged_row(row: dict) -> str | None:
+    """Return a flag code if (arousal, valence, state_idx) looks sign-inverted/extreme, else None."""
+    si = int(row["state_idx"])
+    a = float(row["arousal"])
+    v = float(row["valence"])
+    if si != 0 and v > 0.05:
+        return "non_calm_positive_valence"
+    if si == 0 and a >= 0.8:
+        return "calm_extreme_arousal"
+    return None
+
+
+def _pass1_backup_path(out_csv: Path) -> Path:
+    return out_csv.with_name(f"{out_csv.stem}_pass1_raw{out_csv.suffix}")
+
+
+def _pass2_recheck_path(out_csv: Path) -> Path:
+    return out_csv.with_name(f"{out_csv.stem}_pass2_recheck{out_csv.suffix}")
+
+
+def _merge_pass1_and_pass2(pass1_rows: list[dict], recheck_rows: list[dict]) -> list[dict]:
+    updates = {r["clip_name"]: r for r in recheck_rows}
+    return [dict(updates[r["clip_name"]]) if r["clip_name"] in updates else dict(r) for r in pass1_rows]
+
+
+def _build_recheck_wavs(
+    audio_dir: Path,
+    pass1_rows: list[dict],
+    rater_id: str,
+    seed: int = 42,
+    decoy_count: int | None = None,
+) -> tuple[list[Path], int, int]:
+    wav_by_name = {w.name: w for w in sorted(audio_dir.rglob("*.wav"))}
+    flagged_names = sorted(
+        r["clip_name"]
+        for r in pass1_rows
+        if is_flagged_row(r) is not None and r["clip_name"] in wav_by_name
+    )
+    if not flagged_names:
+        return [], 0, 0
+
+    calm_pool = sorted(
+        r["clip_name"]
+        for r in pass1_rows
+        if is_flagged_row(r) is None and int(r["state_idx"]) == 0 and r["clip_name"] in wav_by_name
+    )
+    n_dec = max(5, min(10, (len(flagged_names) + 1) // 2)) if decoy_count is None else max(0, int(decoy_count))
+    n_dec = min(n_dec, len(calm_pool))
+    rng = random.Random(f"recheck-{seed}-{rater_id}")
+    decoys = rng.sample(calm_pool, k=n_dec) if n_dec > 0 else []
+    selected = flagged_names + decoys
+    rng.shuffle(selected)
+    return [wav_by_name[name] for name in selected], len(flagged_names), len(decoys)
+
+
 def _play_wav_cli(wav: Path, blind_tmp_wav: Path) -> None:
     try:
         import sounddevice as sd  # optional playback if installed
@@ -118,10 +173,6 @@ def _prompt_dimension(
             print(f"  Out of range ({val}); enter a value in [{lo}, {hi}].")
             continue
         return val
-
-
-def _prompt_float_in_range(prompt: str, lo: float = -1.0, hi: float = 1.0, allow_quit: bool = False) -> float | None:
-    return _prompt_dimension(prompt, lo=lo, hi=hi, allow_quit=allow_quit)
 
 
 def _prompt_state_idx(n_states: int, on_replay: Callable[[], None] | None = None) -> int:
@@ -208,16 +259,55 @@ class _BlindSessionState:
     Exposes ONLY opaque integer tokens to the browser — never filenames or paths.
     """
 
-    def __init__(self, audio_dir: Path, rater_id: str, out_csv: Path, seed: int = 42) -> None:
+    def __init__(
+        self,
+        audio_dir: Path,
+        rater_id: str,
+        out_csv: Path,
+        seed: int = 42,
+        recheck_mode: bool = False,
+        decoy_count: int | None = None,
+    ) -> None:
         self.rater_id = rater_id
         self.out_csv = out_csv
-        self.wavs = _ordered_wavs(audio_dir, rater_id, seed=seed)
-        self.rows = _load_existing_rows(out_csv)
+        self.recheck_mode = bool(recheck_mode)
+        self.pass1_backup_csv = _pass1_backup_path(out_csv)
+        self.recheck_csv = _pass2_recheck_path(out_csv)
+        self.pass1_rows: list[dict] = []
+        self.recheck_rows: list[dict] = []
+        self.n_flagged = 0
+        self.n_decoys = 0
+
+        if self.recheck_mode:
+            if not out_csv.exists() and not self.pass1_backup_csv.exists():
+                raise FileNotFoundError(
+                    f"No existing ratings found at {out_csv}; run a normal annotation session first."
+                )
+            if not self.pass1_backup_csv.exists():
+                self.pass1_backup_csv.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(out_csv, self.pass1_backup_csv)
+            self.pass1_rows = _load_existing_rows(self.pass1_backup_csv)
+            self.recheck_rows = _load_existing_rows(self.recheck_csv)
+            self.wavs, self.n_flagged, self.n_decoys = _build_recheck_wavs(
+                audio_dir,
+                self.pass1_rows,
+                rater_id,
+                seed=seed,
+                decoy_count=decoy_count,
+            )
+            self.rows = _merge_pass1_and_pass2(self.pass1_rows, self.recheck_rows)
+        else:
+            self.wavs = _ordered_wavs(audio_dir, rater_id, seed=seed)
+            self.rows = _load_existing_rows(out_csv)
+
         self.lock = threading.Lock()
         self.session_rated_since_start = 0
 
+    def _active_rows(self) -> list[dict]:
+        return self.recheck_rows if self.recheck_mode else self.rows
+
     def _next_unrated_index(self) -> int | None:
-        done = {r["clip_name"] for r in self.rows}
+        done = {r["clip_name"] for r in self._active_rows()}
         for i, w in enumerate(self.wavs):
             if w.name not in done:
                 return i
@@ -226,15 +316,17 @@ class _BlindSessionState:
     def get_state(self) -> dict:
         with self.lock:
             total = len(self.wavs)
-            done_names = {r["clip_name"] for r in self.rows}
+            active = self._active_rows()
+            done_names = {r["clip_name"] for r in active}
             done_in_set = sum(1 for w in self.wavs if w.name in done_names)
             nxt = self._next_unrated_index()
             break_due = self.session_rated_since_start > 0 and (self.session_rated_since_start % 35 == 0)
             return {
                 "rater_id": self.rater_id,
+                "recheck_mode": self.recheck_mode,
                 "total": total,
                 "done_count": done_in_set,
-                "can_undo": len(self.rows) > 0,
+                "can_undo": len(active) > 0,
                 "break_due": break_due,
                 "finished": nxt is None,
                 "token": nxt,
@@ -260,35 +352,65 @@ class _BlindSessionState:
             if not (0 <= token < len(self.wavs)):
                 return False, "Invalid clip token.", {}
             cname = self.wavs[token].name
-            # Replace if resubmitted for same clip, otherwise append
-            self.rows = [r for r in self.rows if r["clip_name"] != cname]
-            self.rows.append(
-                {
-                    "rater_id": self.rater_id,
-                    "clip_name": cname,
-                    "arousal": round(float(arousal), 4),
-                    "valence": round(float(valence), 4),
-                    "state_idx": int(state_idx),
-                    "state_label": STATE_NAMES[int(state_idx)],
-                }
-            )
-            _save_rows_atomic(self.out_csv, self.rows)
+            new_row = {
+                "rater_id": self.rater_id,
+                "clip_name": cname,
+                "arousal": round(float(arousal), 4),
+                "valence": round(float(valence), 4),
+                "state_idx": int(state_idx),
+                "state_label": STATE_NAMES[int(state_idx)],
+            }
+            if self.recheck_mode:
+                self.recheck_rows = [r for r in self.recheck_rows if r["clip_name"] != cname]
+                self.recheck_rows.append(new_row)
+                _save_rows_atomic(self.recheck_csv, self.recheck_rows)
+                self.rows = _merge_pass1_and_pass2(self.pass1_rows, self.recheck_rows)
+                _save_rows_atomic(self.out_csv, self.rows)
+            else:
+                # Replace if resubmitted for same clip, otherwise append
+                self.rows = [r for r in self.rows if r["clip_name"] != cname]
+                self.rows.append(new_row)
+                _save_rows_atomic(self.out_csv, self.rows)
             self.session_rated_since_start += 1
         return True, "Saved", self.get_state()
 
     def undo(self) -> tuple[bool, dict]:
         with self.lock:
-            if not self.rows:
-                return False, {}
-            self.rows.pop()
-            _save_rows_atomic(self.out_csv, self.rows)
+            if self.recheck_mode:
+                if not self.recheck_rows:
+                    return False, {}
+                self.recheck_rows.pop()
+                _save_rows_atomic(self.recheck_csv, self.recheck_rows)
+                self.rows = _merge_pass1_and_pass2(self.pass1_rows, self.recheck_rows)
+                _save_rows_atomic(self.out_csv, self.rows)
+            else:
+                if not self.rows:
+                    return False, {}
+                self.rows.pop()
+                _save_rows_atomic(self.out_csv, self.rows)
             if self.session_rated_since_start > 0:
                 self.session_rated_since_start -= 1
         return True, self.get_state()
 
 
-def _render_ui_html(rater_id: str) -> str:
+def _render_ui_html(rater_id: str, recheck_mode: bool = False) -> str:
     safe_rater = html.escape(rater_id)
+    mode_badge = ' <span class="badge warn">Pass 2 Scale Check</span>' if recheck_mode else ""
+    recheck_banner = (
+        '<div class="banner info" style="display:block;">'
+        "<b>Scale-clarification pass (blind randomized mix).</b> "
+        "Arousal = energy/loudness; Valence = pleasantness "
+        "(<b>Anger, Stress, Resignation &amp; Distress are NEGATIVE -0.4 to -0.8</b>; "
+        "Polite/Happy is POSITIVE +0.4 to +0.8)."
+        "</div>"
+        if recheck_mode
+        else ""
+    )
+    done_subtitle = (
+        "Saved ${st.done_count} / ${st.total} blind recheck clips and merged into your ratings CSV (Pass-1 raw archive preserved)."
+        if recheck_mode
+        else "Saved ${st.done_count} / ${st.total} blinded clips to CSV."
+    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -309,6 +431,7 @@ def _render_ui_html(rater_id: str) -> str:
   .wrap {{ width: 100%; max-width: 780px; }}
   .topbar {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }}
   .badge {{ background: var(--accent-bg); color: var(--accent); padding: 4px 10px; border-radius: 999px; font-weight: 600; font-size: 13px; }}
+  .badge.warn {{ background: rgba(245, 158, 11, .18); color: #fde68a; border: 1px solid rgba(245, 158, 11, .45); }}
   .progress-track {{ height: 8px; background: var(--card); border-radius: 999px; overflow: hidden; margin-bottom: 16px; border: 1px solid var(--border); }}
   .progress-fill {{ height: 100%; background: linear-gradient(90deg, #38bdf8, #22c55e); width: 0%; transition: width .25s ease; }}
   .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin-bottom: 14px; }}
@@ -353,6 +476,13 @@ def _render_ui_html(rater_id: str) -> str:
   .banner {{ padding: 10px 14px; border-radius: 10px; font-size: 13px; margin-bottom: 12px; display: none; }}
   .banner.warn {{ background: rgba(245, 158, 11, .14); border: 1px solid rgba(245, 158, 11, .5); color: #fde68a; }}
   .banner.info {{ background: rgba(56, 189, 248, .12); border: 1px solid rgba(56, 189, 248, .4); color: #bae6fd; }}
+  .inline-guard {{
+    display: none; margin: 12px 0; padding: 12px 14px; border-radius: 12px;
+    background: rgba(245, 158, 11, .16); border: 2px solid #f59e0b; color: #fef3c7; font-size: 13px;
+  }}
+  .inline-guard-title {{ font-weight: 700; color: #fde68a; margin-bottom: 6px; }}
+  .inline-guard-chk {{ display: flex; align-items: center; gap: 8px; margin-top: 8px; cursor: pointer; font-weight: 600; color: #ffffff; }}
+  .inline-guard-chk input {{ width: 16px; height: 16px; accent-color: #f59e0b; cursor: pointer; }}
   .hint {{ font-size: 12px; color: var(--muted); }}
   details {{ margin-top: 8px; font-size: 12px; color: var(--muted); }}
   summary {{ cursor: pointer; color: var(--accent); }}
@@ -364,16 +494,14 @@ def _render_ui_html(rater_id: str) -> str:
 <body>
 <div class="wrap">
   <div class="topbar">
-    <h1>EQlizer Blind Audio Rater <span class="badge">Rater {safe_rater}</span></h1>
+    <h1>EQlizer Blind Audio Rater <span class="badge">Rater {safe_rater}</span>{mode_badge}</h1>
     <div id="progressText" class="hint">Loading...</div>
   </div>
   <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
 
+  {recheck_banner}
   <div id="breakBanner" class="banner info">
     Ear break reminder: you've rated 35 clips this session. Take a 2-minute pause — your progress is saved after every clip.
-  </div>
-  <div id="signBanner" class="banner warn">
-    Double-check Valence sign: you chose a negative emotion state with positive Valence (&gt; 0). (Still allowed if intentional.)
   </div>
 
   <div id="mainView">
@@ -414,18 +542,18 @@ def _render_ui_html(rater_id: str) -> str:
 
     <div class="card">
       <h2>
-        <span>2. Valence <span class="hint">(Pleasantness vs Distress)</span></span>
+        <span>2. Valence <span class="hint">(Pleasantness vs Unpleasantness &mdash; anger is NEGATIVE)</span></span>
         <span id="valencePill" class="val-pill unset">Not set</span>
       </h2>
       <div class="preset-grid" id="valencePresets">
         <button type="button" class="preset-btn" data-val="-0.8"><span class="preset-num">-0.8</span><span class="preset-lbl">Sobbing / Intense Rage</span></button>
-        <button type="button" class="preset-btn" data-val="-0.4"><span class="preset-num">-0.4</span><span class="preset-lbl">Anxious / Defeated</span></button>
+        <button type="button" class="preset-btn" data-val="-0.4"><span class="preset-num">-0.4</span><span class="preset-lbl">Anxious / Irritated / Angry</span></button>
         <button type="button" class="preset-btn" data-val="0.0"><span class="preset-num">0.0</span><span class="preset-lbl">Neutral</span></button>
         <button type="button" class="preset-btn" data-val="0.4"><span class="preset-num">+0.4</span><span class="preset-lbl">Polite / Warm</span></button>
-        <button type="button" class="preset-btn" data-val="0.8"><span class="preset-num">+0.8</span><span class="preset-lbl">Cheerful</span></button>
+        <button type="button" class="preset-btn" data-val="0.8"><span class="preset-num">+0.8</span><span class="preset-lbl">Cheerful / Happy (never angry)</span></button>
       </div>
       <input id="valenceSlider" type="range" min="-1" max="1" step="0.05" value="0" />
-      <div class="range-ends"><span>-1.0 (severe distress/rage)</span><span>0.0 (neutral)</span><span>+1.0 (very positive)</span></div>
+      <div class="range-ends"><span>-1.0 (severe distress / rage)</span><span>0.0 (neutral)</span><span>+1.0 (very positive / happy)</span></div>
     </div>
 
     <div class="card">
@@ -440,6 +568,15 @@ def _render_ui_html(rater_id: str) -> str:
         <button type="button" class="state-btn" data-idx="3"><span class="state-key">3</span><span class="state-name">resigned</span><div class="state-desc">Flat, slow, tired defeat (no voice crack)</div></button>
         <button type="button" class="state-btn" data-idx="4"><span class="state-key">4</span><span class="state-name">distressed</span><div class="state-desc">Tremor, crack, sob, choked (even quiet)</div></button>
       </div>
+    </div>
+
+    <div id="inlineSignGuard" class="inline-guard">
+      <div class="inline-guard-title">Check Valence / Arousal Sign Before Saving</div>
+      <div id="inlineSignMsg"></div>
+      <label class="inline-guard-chk">
+        <input type="checkbox" id="confirmUnusualChk" />
+        <span>I double-checked: this unusual Arousal/Valence + State combination is intentional.</span>
+      </label>
     </div>
 
     <div class="row">
@@ -468,15 +605,35 @@ let submitting = false;
 const el = (id) => document.getElementById(id);
 const fmt = (v) => (v >= 0 ? "+" : "") + Number(v).toFixed(2);
 
+function checkUnusualCombo() {{
+  if (selStateIdx === null) return null;
+  if (selStateIdx !== 0 && selValence !== null && selValence > 0.05) {{
+    return `You selected state "${{STATE_NAMES[selStateIdx]}}" with positive Valence (${{fmt(selValence)}}). Anger, Stress, Resignation, and Distress are NEGATIVE (-0.4 to -0.8), whereas +0.8 is Cheerful / Happy.`;
+  }}
+  if (selStateIdx === 0 && selArousal !== null && selArousal >= 0.8) {{
+    return `You selected "calm_cooperative" with explosive Arousal (${{fmt(selArousal)}} >= +0.80). Check whether State or Arousal was clicked by mistake.`;
+  }}
+  return null;
+}}
+
 function updateSignWarning() {{
-  const warn = selValence !== null && selStateIdx !== null && selStateIdx !== 0 && selValence > 0.05;
-  el("signBanner").style.display = warn ? "block" : "none";
+  const msg = checkUnusualCombo();
+  const guard = el("inlineSignGuard");
+  if (msg) {{
+    el("inlineSignMsg").textContent = msg;
+    guard.style.display = "block";
+    return true;
+  }}
+  guard.style.display = "none";
+  el("confirmUnusualChk").checked = false;
+  return false;
 }}
 
 function updateSubmitReady() {{
-  const ready = currentState && !currentState.finished && selArousal !== null && selValence !== null && selStateIdx !== null && !submitting;
+  const unusual = updateSignWarning();
+  const confirmed = !unusual || el("confirmUnusualChk").checked;
+  const ready = currentState && !currentState.finished && selArousal !== null && selValence !== null && selStateIdx !== null && confirmed && !submitting;
   el("submitBtn").disabled = !ready;
-  updateSignWarning();
 }}
 
 function setArousal(v) {{
@@ -514,6 +671,7 @@ function setStateIdx(idx) {{
 function resetSelections() {{
   selArousal = null; selValence = null; selStateIdx = null;
   el("arousalSlider").value = 0; el("valenceSlider").value = 0;
+  el("confirmUnusualChk").checked = false;
   ["arousalPill", "valencePill", "statePill"].forEach((id) => {{
     el(id).textContent = "Not set";
     el(id).classList.add("unset");
@@ -539,7 +697,7 @@ function renderState(st) {{
   if (st.finished) {{
     el("mainView").style.display = "none";
     el("doneView").style.display = "block";
-    el("doneSummary").textContent = `Saved ${{st.done_count}} / ${{st.total}} blinded clips to CSV.`;
+    el("doneSummary").textContent = `{done_subtitle}`;
     return;
   }}
 
@@ -606,6 +764,7 @@ document.querySelectorAll("#stateButtons .state-btn").forEach((b) =>
 );
 el("arousalSlider").addEventListener("input", (e) => setArousal(e.target.value));
 el("valenceSlider").addEventListener("input", (e) => setValence(e.target.value));
+el("confirmUnusualChk").addEventListener("change", updateSubmitReady);
 el("replayBtn").addEventListener("click", playClip);
 el("submitBtn").addEventListener("click", submitCurrent);
 el("undoBtn").addEventListener("click", undoLast);
@@ -639,9 +798,18 @@ def create_annotation_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     seed: int = 42,
+    recheck_mode: bool = False,
+    decoy_count: int | None = None,
 ) -> tuple[ThreadingHTTPServer, _BlindSessionState]:
-    session = _BlindSessionState(audio_dir, rater_id, out_csv, seed=seed)
-    index_bytes = _render_ui_html(rater_id).encode("utf-8")
+    session = _BlindSessionState(
+        audio_dir,
+        rater_id,
+        out_csv,
+        seed=seed,
+        recheck_mode=recheck_mode,
+        decoy_count=decoy_count,
+    )
+    index_bytes = _render_ui_html(rater_id, recheck_mode=recheck_mode).encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -729,17 +897,34 @@ def run_annotation_ui(
     port: int = 8765,
     seed: int = 42,
     open_browser: bool = True,
+    recheck_mode: bool = False,
+    decoy_count: int | None = None,
 ) -> None:
-    server, session = create_annotation_server(audio_dir, rater_id, out_csv, port=port, seed=seed)
+    server, session = create_annotation_server(
+        audio_dir,
+        rater_id,
+        out_csv,
+        port=port,
+        seed=seed,
+        recheck_mode=recheck_mode,
+        decoy_count=decoy_count,
+    )
     if not session.wavs:
         server.server_close()
-        print(f"No WAV files found in {audio_dir}. Place consented recordings there first.")
+        if recheck_mode:
+            print(f"No flagged rows found for {rater_id}; nothing to recheck.")
+        else:
+            print(f"No WAV files found in {audio_dir}. Place consented recordings there first.")
         return
 
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}"
     st = session.get_state()
-    print(f"EQlizer Blind Audio Rater UI ({rater_id}): {st['done_count']}/{st['total']} done.")
+    if recheck_mode:
+        print(f"EQlizer Blind Audio Rater UI ({rater_id}, Pass-2 Scale Check): {st['done_count']}/{st['total']} done.")
+        print(f"Pass-1 raw backup preserved at: {session.pass1_backup_csv}")
+    else:
+        print(f"EQlizer Blind Audio Rater UI ({rater_id}): {st['done_count']}/{st['total']} done.")
     print(f"Open in browser: {url}")
     print(f"Saving incrementally to: {out_csv}  (Press Ctrl+C to stop)")
     if open_browser:
@@ -761,6 +946,17 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=8765, help="Local port for --ui server (0 picks any free port).")
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser in --ui mode.")
     ap.add_argument(
+        "--recheck-flagged",
+        action="store_true",
+        help="Pass-2 blind scale check for flagged rows + calm decoys; preserves immutable *_pass1_raw.csv archive.",
+    )
+    ap.add_argument(
+        "--decoy-count",
+        type=int,
+        default=None,
+        help="Optional override for number of calm decoy clips in --recheck-flagged mode.",
+    )
+    ap.add_argument(
         "--scale",
         choices=("raw", "1-5"),
         default="raw",
@@ -768,7 +964,19 @@ if __name__ == "__main__":
     )
     args = ap.parse_args()
     out_p = args.out or Path(f"data/processed/annotations_rater_{args.rater}.csv")
-    if args.ui:
+    if args.recheck_flagged:
+        if not args.ui:
+            print("Note: --recheck-flagged runs in the browser UI (--ui).")
+        run_annotation_ui(
+            args.audio_dir,
+            args.rater,
+            out_p,
+            port=args.port,
+            open_browser=not args.no_browser,
+            recheck_mode=True,
+            decoy_count=args.decoy_count,
+        )
+    elif args.ui:
         run_annotation_ui(args.audio_dir, args.rater, out_p, port=args.port, open_browser=not args.no_browser)
     else:
         run_annotation_session(args.audio_dir, args.rater, out_p, scale_1_to_5=(args.scale == "1-5"))

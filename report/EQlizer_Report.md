@@ -1,92 +1,89 @@
-# EQlizer: Voice-Only Affect Detection and Fail-Closed Distress Routing for Narrowband Indian Telephony
+# EQlizer: Voice-Only Affect Detection, Fail-Closed Distress Guardrail & Hardened CRM Staging
 
 **Perfios × Techfest IIT Bombay 2026 · Theme 1 (Debt Collections) · Problem 1**  
-*Offline CPU Runtime (`p95 = 130.5 ms` vs. `500 ms` SLA) · Zero-ASR Data Minimization Verified · DPDP-Aligned*
+*Offline CPU Runtime (`p50 = 35.2 ms / p95 = 37.9 ms` vs. `500 ms` SLA) · Zero-ASR Data Minimization Verified · Zero Paid APIs*
 
 ---
 
-## 1. Problem Framing, Baseline & Business Impact
+## 1. Problem Framing, Phased Wedge & Exact Unit Economics (`1.5%` Prevalence)
 
-In Indian retail debt collections, outbound teams and AI voicebots handle 10,000+ calls/day where manual QA audits only **2–3%** of calls. Transcript sentiment cannot distinguish a calm promise (*"Main shukravaar tak payment kar dunga"*) from the exact same words spoken with vocal tremor, breathy sobbing, or extreme stress. Pushing a vulnerable borrower risks **RBI Integrated Ombudsman** complaints (illustrative cost: **₹15,000–₹25,000/complaint**) and violates **RBI Responsible Business Conduct (RBC) Directions, 2025** and **MD – Regulatory Framework for Microfinance Loans, 2022**.
+Indian outbound collections teams handle `10,000+` calls/day while manual QA audits only **2–3%** of calls. Transcript sentiment cannot distinguish a calm promise (*"Main shukravaar tak payment kar dunga"*) from the exact same sentence spoken under vocal tremor or breathy sobbing. Pushing a distressed borrower triggers **RBI Integrated Ombudsman** risk (illustrative cost: **₹15,000–₹25,000/complaint**) and breaches **RBI Responsible Business Conduct (RBC) Directions, 2025** and **MD – Regulatory Framework for Microfinance Loans, 2022**.
 
-**EQlizer** is a CPU-only, offline, zero-ASR acoustic perception and guardrail sidecar.  
-- **Economic Buyer & Phased Wedge:** **CCO / Head of Collections QA** (Phase 1: 100% Post-Call Batch QA CLI on newly IVR-consented calls & agent-channel conduct; Phase 2: Outbound AI Voicebot Guardrail) $\to$ **Head of Collections** (Phase 3: Human-Agent Copilot).
-- **Unit Economics (per 10,000 Consented Calls — Measured Held-Out vs. Target Production):** Because missed-distress Ombudsman escalation (`₹20,000`) is **416×** costlier than a 4-minute human review (`4 × ₹12 = ₹48`), prevalence-weighted operating-point selection (`1.5%` distress prevalence = `150` calls, `r_prevent = 10%` base case, `₹35,000` QA savings) yields positive net value even at the **current measured held-out operating point** (`36.67%` recall @ `16.67%` FAR from `eval/operating_point_sweep.json`) and scales substantially as Indian-domain fine-tuning reaches production targets:
+**EQlizer v3.3.2** is a CPU-only, offline acoustic perception and fail-closed guardrail sidecar separating two distinct economic phases:
+1. **Phase 1 — Standalone Post-Call Batch QA (`+₹35,000 / 10k` calls):** Replaces 2–3% random human sampling with 100% IVR-consented acoustic QA flagging (`runtime/batch_qa.py`), delivering net QA-labor savings independent of live dialer intervention.
+2. **Phase 2/3 — Soft Bot Suppression & Human-Confirmed Copilot (`₹0` Auto-Freeze Slippage):** At `1.5%` distress prevalence (`150` distress / `9,850` non-distress calls per `10k`), `r_prevent = 10%` (`₹2,000` gross / `₹1,952` net per true catch after `₹48` review), the **break-even live FAR at `₹0` slippage is `12.39%`**. Automatically writing a 7-day hard freeze at `1.79%–2.54%` precision (`₹250` wrongful-freeze slippage) loses `−₹2.84L` to `−₹4.31L / 10k`; therefore, EQlizer writes **`SOFT_BOT_SUPPRESSION`** (`24 h`, routing bot re-dials without blocking human outreach) and upgrades to hard cool-off **only on 1-click Agent Confirmation**.
 
-| Operating Point (`r_prevent = 10%`, `1.5%` prevalence) | True Catches / False Handoffs | Alert Precision | Escalation + QA Savings | Review Cost (`× ₹48`) | Break-Even $r_{\text{prevent}}$ | Net Value / 10k Calls |
-|---|---:|---:|---:|---:|---:|---:|
-| **Measured Held-Out** (`36.67%` rec @ `16.67%` FAR) | `55` / `1,642` | `3.24%` | `₹1,10,010 + ₹35,000` | `−₹78,816` | `7.16%` (`₹1,433`) | **`+₹66,194`** |
-| **Target Production** (`80.0%` rec @ `8.0%` FAR, illustrative) | `120` / `788` | `13.22%` | `₹2,40,000 + ₹35,000` | `−₹37,824` | `1.6%` (`₹315`) | **`+₹2,37,176`** |
-
----
-
-## 2. Data, Label Mapping & Telephony Realism
-
-### 2.1 Corpora, Speaker-Independent Splits & `#D-01` / `#D-07` Mapping
-We combine **CREMA-D** (`7,442` clips, `91` speakers, `12` EN sentences), **RAVDESS** (`1,440` speech clips, `24` speakers, `2` EN sentences), and a curated speaker-disjoint, gender-balanced subset of **IITKGP-SEHSC** (Hindi, `10` speakers `5M + 5F`, `15` fixed Hindi sentences: `4` train speakers `2F+2M` across sessions `1..4` = `1,344` clips; `6` unseen test speakers `3F+3M` session `1` = `504` clips; opaque `IITKGP_01..10` IDs) into a strictly speaker-disjoint split (`9,691` mapped clips across `125` speakers: `6,750` train / `1,220` val / `1,721` test). Meanwhile, the `148`-clip consented Indian debt-collection benchmark (`local_audio/`, `7` speakers `6M + 1F`, EN + HI) remains **100% excluded from training** for pure zero-shot evaluation and is also evaluated jointly with the `6` unseen `IITKGP-SEHSC` test speakers (`652` clips across **`13` unseen Indian speakers: `9M + 4F`**).
-
-Per `constraints.md` §2.1, we merge `cooperative` into `calm_cooperative` and drop `evasive` from the emotion classifier (inferring "evasion" from pauses penalises elderly, non-native, or poor-2G callers; instead, high VAD pause ratio emits a non-punitive *"Line/answer unclear — rephrase simply"* hint). Because `CREMA-D` filename tags only include intensity (`LO/MD/HI`) on sentence `IEO` (`22%` of clips), we parse **`processedResults/summaryTable.csv`** (`VoiceVote` + crowd-sourced continuous `VoiceLevel` `[0, 100]` across all `7,442` clips) + `RAVDESS` intensity + per-speaker RMS intensity ranks on `IITKGP-SEHSC` (`#D-07`, excluding `surprise`/`sarcastic`):
-- `calm_cooperative`: `Neutral`, `Calm`, or `Happy (VoiceLevel < 65 / lower intensity)`
-- `stressed` *(constructed proxy)*: `Fearful (VoiceLevel < 60 / lower intensity)` or `Angry/Disgust (< 45)`
-- `angry`: `Angry/Disgust (VoiceLevel >= 45)`
-- `resigned` *(constructed proxy)*: `Sad (VoiceLevel < 50 / lower RMS quartile)`
-- `distressed`: `Sad (VoiceLevel >= 50 / upper RMS)` or `Fearful (VoiceLevel >= 60 / upper RMS)`
-
-Continuous `(Arousal, Valence)` proxy training targets scale Russell Circumplex anchors by `VoiceLevel / 100.0` (labelled proxy supervision per `constraints.md` §3.4 & §6).
-
-### 2.2 Disjoint Codecs & `AMR-NB` CELP Feature Distortion Audit
-Train audio uses `8 kHz` `300–3,400 Hz` bandpass + `G.711 μ-law` / `AMR-NB 12.2k` (`12–22 dB` noise); evaluation uses **unseen** `G.711 A-law` + harsher noise (`8–16 dB`), plus `Gyan.FFmpeg` `libopencore_amrnb` (`12.2k` & `4.75k` CELP) + modulated babble + `3%` burst packet loss. On 60 held-out clips (`eval/codec_audit_results.json`):
-- **HNR** (`ρ = 0.864`), **F0** (`ρ = 0.749`), and **Shimmer** (`ρ = 0.699`) survive `AMR-NB 4.75k`, while **Loudness** shifts by **`1.54 σ`** (proving codec-matched priors are mandatory) and **Jitter** drops to `ρ = 0.282` on `G.711 A-law` (never gate distress on jitter alone).
+| Scenario (`1.5%` prev., `r_prevent=10%`, `n=30+30` Held-Out) | Recall / FAR | Prec. | Phase 2/3 Copilot (`₹0` slip) | Phase 1 QA | Combined / 10k | Auto-Freeze (`₹250` slip) |
+|---|---|---:|---:|---:|---:|---:|
+| **Held-Out Exposure FAR** (`tau=0.325, k=3/5`) | `20.00%` / `11.67%` | `2.54%` | **`+₹3,384`** *(below 12.39% BE)* | `+₹35,000` | **`+₹38,384`** | `−₹2,83,990` |
+| **Held-Out Full-Call FAR** (`tau=0.325, k=3/5`) | `20.00%` / `16.67%` | `1.79%` | `−₹20,256` *(above 12.39% BE)* | `+₹35,000` | **`+₹14,744`** | `−₹4,30,755` |
+| **Target Production** *(illustrative)* | `80.00%` / `8.00%` | `13.22%` | **`+₹2,02,176`** | `+₹35,000` | **`+₹2,37,176`** | `−₹4,824` |
 
 ---
 
-## 3. Architecture & Hardware Kill-Gate Decisions
+## 2. Corpora, Licences, Proxy Mapping & AMR-NB Codec Audit
 
-### 3.1 Real-CPU Neural SSL Kill-Gate (`#D-05`)
-On our target `i5-13450HX` CPU (`4 threads`, `2.5 s` windows, ONNX FP32), real pretrained **`microsoft/wavlm-base` (L0–L6)** measured **`1,867.3 ms p95`** and **`ntu-spml/distilhubert`** measured **`790.6 ms p95`**—both violating the `500 ms` SLA. We locked **Tier-0** (`openSMILE eGeMAPSv02` 93-d Prior-Clamped Dual-Stream MLP + Dual Masked GRL) as the primary engine (`130.5 ms p95` full end-to-end) and trained a **native 8 kHz Log-Mel DS-CNN Dual-Branch** (`4.06 ms p95` ONNX+LogMel, continuous-Hz `n_fft=512` Mel filterbank with zero dead bins) that outperforms both Tier-0 and `eGeMAPS+LogReg` on held-out 5-class UAR (`0.4694`, ECE `0.0464`) and zero-shot `local_audio` UAR (`0.4277`).
+We combine three non-commercial/public corpora on strictly speaker-disjoint `train` (`20,538` views) / `val` (`1,580`: `1,220` EN + `360` HI) / `test` (`1,937`: `1,217` EN `18` spk + `720` HI `4` spk `2F+2M`) splits (`data/splits.py`), plus `148` untouched zero-shot Indian clips (`local_audio/`, `7` spk `6M+1F`, gitignored):
+- **CREMA-D** (`7,442` clips, `91` EN spk, `12` sentences) — Cao et al. (2014), Licence: **ODC-By 1.0**.
+- **RAVDESS** (`1,440` speech clips, `24` EN spk, `2` sentences) — Livingstone & Russo (2018), Licence: **CC BY-NC-SA 4.0**.
+- **IITKGP-SEHSC** (`4` train `2F+2M` / `2` val `1F+1M` / `4` test `2F+2M`, Hindi) — Koolagudi et al. (2011), **Academic Research Terms** (opaque `IITKGP_01..10` tokens).
+- **3-Rater Blind Indian Audit (`local_audio/`, `n=148`, `eval/indian_human_rater_report.json`):** Three raters (`R1..R3`) rated all `148` clips audio-only in shuffled order (`seed=42`). An initial UI scale ambiguity on `angry` Valence (raw `α=0.4777`) was resolved via blind Pass-2 `--recheck-flagged` with calm decoys (with Pass-1 vs. Pass-2 audit provenance recorded in `eval/indian_human_rater_report.json`), reaching **Krippendorff's α**: Arousal **`0.8167`**, Binary Distressed **`0.8409`**, 5-Class **`0.6931`**, Valence **`0.6892`** (`excl. SPK_07`: `0.8365 / 0.8859 / 0.7454 / 0.7159`), with **`8/8` (`100%`)** unanimous match on contradiction prosody clips. Human agreement exposed why `resigned` fails (`42.9%` human recall vs prompts) and showed `SPK_07` (`1F`, `n=20`) had flat acting (`α_state=0.1414`); against Pass-2 human consensus, held-out `SPK_03..07` (`n=104`, 2-spk affine cal on `SPK_01..02`) reaches Arousal CCC `0.5093`, Valence CCC `0.2879`, 5-Class UAR `0.3482`, and all-148 binary distress AUROC **`0.7554`** (held-out `0.6848`).
 
-### 3.2 Prior-Clamped Dual-Stream Normalisation, Gender-Fairness Training & Dual Masked GRL
-- **Speaker-Equalized Prior-Clamped Normalisation (`runtime/normaliser.py`):** Global priors (`priors_egemaps_8k.npz`) are computed with inverse clips-per-speaker weighting so `4` `IITKGP-SEHSC` speakers do not skew priors over `79` EN speakers. Anatomical EWMA baselines (`F0`, `loudness`, `F1–F3`) are **clamped inside a `±1.0 σ_pop` trust tube** around codec-matched training priors and concatenated with raw global z-scores (`88 + 5 = 93-d`). On continuous `+3.0 σ` crying from `t = 0..300 s`, unbounded EWMA decays to `0.00 σ`, whereas prior-clamped holds **`>= +2.00 σ`** indefinitely. Pathology channels (`jitter=30, shimmer=32, HNR=34`) remain strictly global.
-- **Gender-Balanced Distress Weighting & Worst-Group Checkpointing (`#D-07`):** Male distress samples (`× 1.45`) and Hindi samples (`× 1.35`) are weighted inside `focal_ce_loss` with worst-group gender distress checkpoint selection, slashing the public gender distress-recall gap from **`24.43 pp`** down to **`8.06 pp`** overall (`9.22 pp` on English `CREMA-D + RAVDESS`, `9.80 pp` on balanced `3M+3F` Hindi `IITKGP-SEHSC`, and `4.14 pp` on combined Indian `9M+4F`).
-- **Dual Per-Corpus Masked GRL (`train/train_fusion.py`):** Attached separately to `CREMA-D`’s 12 EN fixed sentences and `IITKGP-SEHSC`’s 15 HI fixed sentences (`-λ` backward reversal) so the 128-d bottleneck cannot cheat via lexical or corpus identity, then dropped before ONNX FP32 export.
-- **Train/Serve Parity (`tests/test_train_serve_parity.py`):** Shared `prepare_2_5s_window()` guarantees `< 1e-4` PyTorch-vs-ONNX deviation and `100%` identical 60 s `SafetyGate` traces.
+Per `constraints.md` §2.1, `cooperative` merges into `calm_cooperative` and `evasive` is dropped (`pause_ratio > 0.45` emits a non-punitive clarity hint). Proxy targets (`stressed`, `resigned`) use `CREMA-D` `summaryTable.csv` (`VoiceVote`, `VoiceLevel` `[0,100]`) and `RAVDESS` intensity (`#D-01`), while `IITKGP-SEHSC` drops `surprise`/`sarcastic` (`4-class` leak-free eval). Train audio uses `G.711 μ-law` + `8%` `AMR-NB 12.2k`; test audio uses **unseen** `G.711 A-law` (`8–16 dB`) and `libopencore_amrnb` (`12.2k` & `4.75k` + modulated babble + `3%` burst PLC). On `60` held-out clips (`eval/codec_audit_results.json`): **HNR** (`ρ=0.864`), **F0** (`ρ=0.749`), and **Shimmer** (`ρ=0.699`) survive `AMR-NB 4.75k`, **Loudness** shifts by **`1.54σ`** (proving codec-matched priors mandatory), and **Jitter** drops to `ρ=0.282` on `G.711 A-law`.
 
----
-
-## 4. `SafetyGate` v3.1, Responsible Design & DPDP Alignment
-
-Model scores **never** select actions. `SafetyGate` (`runtime/policy_engine.py`, **zero `reset()`/`unlatch()` methods**) enforces:
-1. **Granular Consent & Loan-Type Windows:** Separates `affect_analysis` consent (`NO_INFERENCE_HUMAN_QUEUE`) from call recording, with a live mid-call `[Withdraw Voice Consent]` kill-switch zeroing the RAM ring buffer and preserving latched urgency/CRM routing context. Enforces `08:00–19:00 IST` (`general_recovery`, RBI RBC 2025) and `09:00–18:00 IST` (`microfinance_loan`, RBI MFI MD 2022).
-2. **Irreversible Distress Latch, Decoupled Queues & Append-Only Cross-Call Lock:** Evaluates acute distress (`k-of-n >= τ`, `2-of-2 >= τ_hi`, or quadrant w/ `p_distressed >= 0.30`) **before** uncertainty abstention (emitting cautious `R-DISTRESS-CANDIDATE` rather than `continue` on pre-latch hits). **Only `R-DISTRESS`** writes an append-only, TTL-bounded cross-call lock to SQLite WAL `locked_accounts` (`TIER1_URGENT_DISTRESS`, supporting clean re-locking after supervisor resolution), with RBI IRACP DPD-aware CRM staging (`DPD < 80` 7d cool-off, `DPD 80–90` 24h specialist callback, `DPD > 90` post-NPA review). Corrupt/NaN telemetry fails closed **in-call** (`R-CORRUPT-STATE` → `TIER2_TECH_FALLBACK`, no borrower lock).
-3. **Call-Scoped Uncertainty & `M=25` Supervisor Escalation:** Low SNR (`< 5 dB` via zero-pad-safe minimum-statistics VAD tracker) or high entropy emits `slow down and empathise` (`R-UNCERTAIN-AUDIO`) for `1..7` windows and latches **in-call only** at window `8` (`R-PERSISTENT-UNCERTAINTY`, `TIER2_LOW_SNR_QA`). Sustained `angry/stressed` tracks `M = 25` voiced windows for arousal reduction (`>= 0.10`) before escalating **in-call** to `TIER1_SUPERVISOR_ESCALATION` (warm transfer without automatic 7-day collection freezes).
-4. **Code-Level Proofs, Zero-ASR Data Minimization & RBI FREE-AI Alignment:** `55/55` pytest checks PASS (`10,000` adversarial post-latch sequences + Hypothesis + AST zero-ASR import check + end-to-end raw-PCM Tier-0 & Dual-Branch parity + IVR consent manifest gating + `--cached` replay + `IITKGP-SEHSC` split balance) and **`89 / 89` (`100.0%`) AST mutants killed** (`tests/mutate_gate.py`). Zero-ASR enforces **data minimization** (zero lexical/transcript capture or storage), while acknowledging that paralinguistic affect inference still triggers **DPDP Act 2023 / Rules 2025** consent, purpose-limitation, and erasure duties—addressed via itemised EN/HI IVR consent, RAM-flushing live withdrawal, stereo `agent_conduct_only` channel isolation, `legal_hold`-aware `/erase` + `erase_borrower`, and **RBI FREE-AI (Aug 2025)** governance.
+![AMR-NB CELP Feature Distortion Audit](figs/amr_nb_distortion_audit.png)
 
 ---
 
-## 5. Results Summary Table (`make reproduce` on Held-Out `CREMA-D + RAVDESS + IITKGP-SEHSC` & Indian Set)
+## 3. Architecture, CPU Kill-Gate & Val-Only Calibration (Stage 1)
 
-| # | Official Metric (`constraints.md` §5) | EQlizer Value | Test Set Used | Baseline Value |
+- **SSL Kill-Gate (`#D-05`):** On CPU (`i5-13450HX`, `2.5 s` ONNX FP32), **`wavlm-base` (L0–L6)** measured **`1,867.3 ms p95`** and **`distilhubert`** **`790.6 ms p95`** (both killed). We ship a **Dual-Branch 8 kHz Log-Mel DS-CNN/BiGRU + Prior-Clamped 93-d eGeMAPS (`±1.0 σ_pop` trust tube)** blended via `log_poe` with two `<1 ms` HistGBDT ONNX heads (`w_gbdt_cls=0.55`, `w_gbdt_bin=0.65`) achieving **`35.2 ms p50 / 37.9 ms p95`** (`644` concurrent calls / 64c, `PRAGMA synchronous=FULL`).
+- **Paired Speaker Bootstrap (`2,000` draws, `18` unseen EN test spk, `eval/stage1_calibration_results.json`):** `Log-PoE` (`0.4822` UAR) vs `eGeMAPS+LogReg` (`0.4941` / `0.4764` traj) is a **statistical tie** (`Δ=+0.0035`, `CI [-0.0562, +0.0678]`, `p=0.953`), while `GBDT` (`0.4954`) significantly beats standalone `Dual-Branch NN` (`0.4330`, `Δ=+0.0595`, `p=0.011`).
+- **Principled Probe O & Val Operating Point (`n=34/class` balanced val speakers):** Calibrated `entropy_abstain_floor=0.03` (below `min p10 = 0.0352` across 6 degraded val views) at `max_norm_entropy=0.90`, halving mean calm false-abstention on `val` (`7.35% → 3.43%`) and eliminating the `calm_ptp_amrnb_babble.wav` false latch without tuning on `local_audio` or raising `T_gbdt` (empirically shown to backfire).
+
+![Paired Speaker Bootstrap and Phase 2/3 Break-Even ROI Diagnostics](figs/roi_and_bootstrap_diagnostics.png)
+
+---
+
+## 4. `SafetyGate` v3.3 & Stage 2 Hardened CRM Staging Architecture
+
+Model scores never execute CRM actions. Instead, [policy_engine.py](../runtime/policy_engine.py) (lean kernel, zero `reset()`/`unlatch()`, **`119/119 = 100.0%` AST mutants killed**) emits `(trigger_reason, latched, ctx)` into the pure resolver [crm_policy.py](../runtime/crm_policy.py) (`POLICY_VERSION = "eqlizer-crm-policy-v1.0"`), freezing an immutable `StagedCrmSpec`:
+
+![EQlizer v3.3.2 Zero-ASR Perception, Lean SafetyGate Kernel & Hardened CRM Staging Architecture](figs/crm_architecture_flow.png)
+
+| Trigger | Configurable Internal NBFC Band (`dpd_days`) | Parameterized `CrmStageCode` | Lock on Agent Confirm / Endpoint (`Idempotency-Key`) |
+|---|---|---|---|
+| `R-DISTRESS` | `0..79` (`< effective_cliff`) | `STAGE_COOLING_OFF_AND_HARDSHIP_TICKET` | `CONFIRMED_HARD_COOLOFF` (`cooloff_days=7d`) / `POST /dialer/suppress-and-hardship-ticket` |
+| `R-DISTRESS` | `80..88` (`Pre-Threshold Escalation`) | `STAGE_PRIORITY_HARDSHIP_CALLBACK` | `CONFIRMED_HARD_COOLOFF` (`<=48h`, def `24h`) / `POST /specialists/priority-hardship-callback` |
+| `R-DISTRESS` | `89..90` (`Same-Day Boundary`) | `STAGE_SAME_DAY_HARDSHIP_SPECIALIST_REVIEW` | `CONFIRMED_SAME_DAY_REVIEW` (`4h`) / `POST /specialists/same-day-hardship-review` |
+| `R-DISTRESS` | `>= 91` (`Post-Threshold Governance`) | `STAGE_POST_THRESHOLD_HARDSHIP_REVIEW` | `CONFIRMED_POST_THRESHOLD_REVIEW` (`72h`) / `POST /specialists/post-threshold-hardship-review` |
+| `R-ACCOUNT-LOCK` | Pre-existing active lock on re-dial | `STAGE_EXISTING_LOCK_SPECIALIST_ROUTING` | Reuses existing lock (no renewal) / `POST /specialists/route-existing-protected-account` |
+| `R-HARDSHIP` | `<=90` eligible / `>90` or ineligible | `SURFACE_POLICY_APPROVED_*` / `LOG_*_CREDIT_REVIEW` | None / `POST /crm/surface-approved-...` or `POST /crm/log-hardship-credit-review` |
+| Non-Distress Latch | `R-DEESCALATION-FAILED` / `R-PERSISTENT-UNCERTAINTY` / `R-CORRUPT-STATE` | `STAGE_SUPERVISOR_WARM_TRANSFER` / `*_RETRY_CLEARER_LINE` / `*_TECH_FALLBACK` | Call-scoped only (`account_locked_sqlite=False`); `Issue 2` allows 1-time `UNCERTAINTY → DISTRESS` upgrade |
+
+- **Audit Store, Batch QA & Dispatcher Guarantees:** SQLite WAL uses `PRAGMA synchronous=FULL`, `BEGIN IMMEDIATE`, archive-safe pre-index dedupe (`locked_accounts_migration_archive`), `UNIQUE(borrower_token, source_call_id)`, one-shot `SOFT_BOT_SUPPRESSION` (`INSERT OR IGNORE`, never resurrected after `supervisor_resolve_lock()` `UPDATE`), SHA-256 business-intent `request_hash` idempotency (`CONFIRMED_LOCAL`), context drift checks on confirm, truthful `dismiss_false_latch()` (`cleared_uncertainty_hold=False`), and symmetric per-call retention under `legal_hold=1` across all 4 tables (minimal tokenized compliance retention, pending bank legal counsel sign-off) with RBI FREE-AI governance alignment. Offline [batch_qa.py](../runtime/batch_qa.py) fails closed when `--consent-manifest` is omitted in `ivr_consented_borrower` mode and evaluates isolated stereo channel 1 (`agent_conduct_only`) via dedicated `R-AGENT-*` conduct scoring without running borrower distress locks.
+
+---
+
+## 5. Results Summary Table (`results_summary_table.md`, `eval/*.json`)
+
+| # | Official Metric (`constraints.md` §5) | EQlizer Value | Test Split Used | Baseline |
 |---:|---|---|---|---|
-| 1a | **Arousal CCC** | **`0.5616`** (Dual-Branch: `0.5535`; `RAVDESS`: `0.7520`) | `CREMA-D + RAVDESS + IITKGP-SEHSC` (`n=1,721`, 24 unseen speakers, 8 kHz `G.711 A-law`) | `eGeMAPS+Ridge`: `0.5272` (`+0.034`) |
-| 1b | **Valence CCC** | **`0.4077`** (Dual-Branch: **`0.4748`**) | `CREMA-D + RAVDESS + IITKGP-SEHSC` (`n=1,721`, 24 unseen speakers, 8 kHz `G.711 A-law`) | `eGeMAPS+Ridge`: `0.3452` (`+0.063` / `+0.130`) |
-| 2 | **Discrete 5-Class UAR** | **`0.4624`** Tier-0 (CI `[0.411, 0.503]`) / **`0.4694`** Dual-Branch (ECE `0.0464`); **Combined Indian (`n=652`, 13 unseen spk `9M+4F`):** **`0.3706`** (`G.711`, DB `0.3877`, zero-shot `local_audio` DB **`0.4277`**) / **`0.3733`** (`AMR-NB 4.75k + 10 dB`, DB `0.3871`, `IITKGP 3M+3F` **`0.4029`**) | `CREMA-D + RAVDESS + IITKGP-SEHSC` (`n=1,721`) + Combined Indian (`n=652`: `148` zero-shot `local_audio` + `504` unseen `IITKGP-SEHSC`) | `eGeMAPS+LogReg`: `0.4650` (public) |
-| 3 | **Content-Invariance Ablation** | `CREMA-D` matched-text UAR **`0.3328`** (`+0.0828` vs text), Arousal $r = 0.9262$, 12-way lexical probe `0.4896 -> 0.2031` (**`70.51%`** output excess drop); 128-d `z` controlled ablation: No-GRL `0.4624` -> GRL **`0.4049`** (**`15.18%`** excess drop, UAR `0.4221 -> 0.4223`); Combined Indian Arousal $r = 0.9073$ (`G.711`) / `0.8894` (`AMR-NB`), `AMR-NB` contradiction distress recall **`100.0%`** | `CREMA-D` (`n=192`, 14 spk) + Combined Indian (`n=652`, 13 spk) | Text-only: `0.2500` · Chance: `0.0833` / `0.2000` |
-| 4 | **PTP Commitment Credibility (Stretch)** | **not attempted** *(gated per `DECISIONS.md`)* | — | — |
-| 5 | **Distress Recall @ Call-Level FAR** | **`36.67%` recall @ `16.67%` FAR** (`7.68 s` median post-onset latch; `10.29%` abstention; val-tuned `tau=0.45, tau_hi=0.75, k=3, n=5`) | Crossfaded held-out calls (`n=60`, 24 unseen EN+HI speakers, sample-accurate onset) | Unweighted frame softmax (>80% FAR) |
-| 6 | **Demographic Fairness Gaps ($\Delta_{\max}$)** | **Overall Gender (`11F + 13M`):** UAR $\Delta =$ **`0.0223`**, Distress Recall $\Delta =$ **`0.0806`** (`50.0%` F vs `41.9%` M); **Public EN Gender:** Distress $\Delta =$ **`0.0922`** (down from `0.2443`!); **Hindi `IITKGP` (`3F + 3M`):** UAR $\Delta =$ **`0.0271`**, Distress $\Delta =$ **`0.0980`** (`ci_valid=true`); **Combined Indian (`9M + 4F`):** UAR $\Delta =$ **`0.0267`** (`G.711`), Distress $\Delta =$ **`0.0414`** (`low_speaker_sample_warning=false`); **Age:** UAR $\Delta =$ `0.0599` (`50+` `n=1` spk, `ci_valid=false`) | Speaker-cluster bootstrap 95% CIs (`eval/fairness_results.json`, `eval/indian_eval_results.json`) | Prior baseline Gender Distress $\Delta = 0.2443$; prior Indian `n=1` F |
-| 7 | **Streaming CPU Latency (`1 Hz`)** | **`p50 = 108.3 ms`, `p95 = 130.5 ms`**, `max = 166.4 ms` (`0.098` core-s/call-s $\approx$ **458 concurrent calls / 64-core CPU**) | 295 continuous 1 Hz chunks (`i5-13450HX`) | `WavLM-Base` L0–L6 FP32: `1,867.3 ms` (killed) |
+| 1a | **Arousal CCC** | **`0.6629`** (Tier-0: `0.6429`) | Held-out EN (`n=1,217`, `18` spk, 8 kHz) | `eGeMAPS+Ridge`: `0.5570` |
+| 1b | **Valence CCC** | **`0.5404`** (Tier-0: `0.4796`) | Held-out EN (`n=1,217`, `18` spk, 8 kHz) | `eGeMAPS+Ridge`: `0.3188` |
+| 2 | **Discrete 5-Class UAR** | **`0.4822`** (`CI [0.4157, 0.5373]`; cold `0.4842`; Tier-0 `0.4033`; `p=0.953` tie vs LogReg; GBDT `0.4954 > DB-NN 0.4330` `p=0.011`) | EN (`n=1,217`, `18` spk) + HI 4-cls `0.3938` (`n=720`, `4` spk); `local_audio` `0.4250` (`G.711`) / `0.2866` (`AMR-NB 4.75k`) | `eGeMAPS+LogReg`: `0.4941` |
+| 3 | **Content-Invariance** | Matched-text UAR **`0.4289`** (`+0.1789` vs text; Tier-0 `0.4249`); Rev-Arousal `r = 0.9167`; 12-way probe `0.5000 → 0.2083` (`70.0%` excess drop); Tier-0 128-d `z` `0.4683 → 0.3580` (`28.6%`) | `CREMA-D` matched (`n=192`, `14` spk) | Text-only: `0.2500` |
+| 4 | **PTP Credibility (Stretch)** | **not attempted** *(gated per `DECISIONS.md`)* | — | — |
+| 5 | **Distress Recall @ Call FAR** | **`20.00%`** (`[9.5%, 37.3%]`) @ **`16.67%`** full FAR / **`11.67%`** exposure FAR (`4.38 s` median latch, `tau=0.325, tau_hi=0.55, k=3/5`) | `n=60` held-out calls (`30+30`, 50/50 G.711 A-law) | Unweighted frame softmax (>80% FAR) |
+| 6 | **Fairness Gaps (`tau=0.325`, cold-start zero leakage)** | EN Gender UAR `Δ=0.0807`, Distress `Δ=0.2578`; Age `18–30 vs 31–50` UAR `Δ=0.1254`, Distress **`Δ=0.1990`**; HI 4-spk UAR `Δ=0.1250`, Distress `Δ=0.4500` (`low_speaker_sample_warning: true`); `local_audio` EN/HI `Δ=0.0071` | Speaker-cluster CIs (`eval/fairness_results.json`) | Reported w/ CIs + PR-AUC (`0.4245` / `0.8073` AUROC) |
+| 7 | **CPU Streaming Latency** | **`p50 = 35.2 ms`, `p95 = 37.9 ms`**, `max = 41.3 ms` (`644` calls / 64c, WAL `FULL`) | `295` 1 Hz chunks on CPU | `WavLM-Base`: `1,867.3 ms p95` (killed) |
 
 ---
 
-## 6. Top-5 Engineering Failure Register & Next Steps
+## 6. Top-5 Engineering Failure Register & Deferred Limitations
 
-1. **Constructed Proxy Classes (`stressed`, `resigned`) & `#D-02` UAR Floor Gap:** Absent in public corpora; mapped via `CREMA-D` `summaryTable.csv` `VoiceLevel` and `IITKGP-SEHSC` per-speaker RMS ranks (`#D-01`, `#D-07`). Dual-Branch (`0.4694`) now exceeds `eGeMAPS+LogReg` (`0.4650`), though both remain below the `#D-02` `0.55` floor and `resigned` recall on Indian clips remains low (`4.7%–16.7%`) — requiring native collections-domain fine-tuning.
-2. **Remaining Subgroup & Annotation Gaps (Gender Distress Gap & `n=1` Indian Female Now Resolved):** Curated `IITKGP-SEHSC` (`5M + 5F`) + gender-fairness training cut the overall gender distress-recall gap from **`24.43 pp` to `8.06 pp`** (`9.22 pp` on English, `4.14 pp` on combined Indian `9M + 4F`) and raised unseen female Indian speakers from `n = 1` to **`n = 4`** (`low_speaker_sample_warning: false`). Remaining gaps: age `50+` still has `n = 1` speaker (`ci_valid = false`), `local_audio/` standalone still has `n = 1` woman (`SPK_07`), and blind 3-rater Krippendorff's $\alpha$ annotation + uncut multi-turn Indian calls remain pending via `eval/annotate_cli.py` and `data/ingest_indian.py`.
-3. **Call-Level Recall/FAR Trade-Off (`36.67% @ 16.67% FAR`):** While prevalence-weighted tuning and `IITKGP-SEHSC` training lifted call-level recall from `30.0%` to `36.67%` (net ROI `+₹66,194` / 10k calls), call-level distress recall remains below the `#D-02` `80%` target; a dedicated binary distress head calibrated on real multi-turn Indian recordings is the primary next ML milestone.
-4. **`AMR-NB` CELP Distortion & Synthetic Crossfades:** Multi-codec (`AMR-NB 12.2k` + colored noise + gain jitter) + Hindi training holds `AMR-NB 4.75k + 10 dB` Indian UAR at `0.3733` (`0.4029` on balanced `IITKGP 3M+3F`, `100%` contradiction distress recall on `local_audio`), though spliced crossfaded calls still lack natural conversational cadence.
-5. **Reproducibility & DPDP Privacy Boundary:** Raw volunteer audio (`local_audio/`) and actor names are never committed; `make reproduce` verifies full audio-to-ONNX on `CREMA-D` + `RAVDESS` + curated `IITKGP-SEHSC` (`IITKGP_01..10`), while `batch_qa.py` enforces stereo channel isolation in `agent_conduct_only` mode so unconsented mono borrower audio is never scored.
-
-### 6.1 Mandatory Pre-Deployment Validation Checklist
-1. **Blind 3-Rater Perceived Annotation & Krippendorff's $\alpha$ (`eval/annotate_cli.py`, `data/ingest_indian.py`):** Complete 3 independent blinded raters on a stratified 50–60 clip Indian subset (~15–20 min/rater) to separate model error from acted/elicited label ambiguity and validate human-grounded continuous `(Arousal, Valence)` CCC + 2-speaker affine calibration.
-2. **Elderly (`50+`) & Domain-Specific Indian Female Coverage:** While `IITKGP-SEHSC` resolved the female Indian speaker floor (`n = 4` unseen Indian women across `eval/indian_eval_results.json`, `3F + 3M` balanced Hindi slice) and cut the gender distress gap to `< 10 pp` across every corpus, age `50+` still has `n = 1` speaker (`ci_valid = false`) and `local_audio/` debt-collection scripts should add `2+` elderly/female volunteers before pilot rollout.
-3. **Uncut Multi-Turn Indian Role-Play Calls (`CALL_A` & `CALL_B` in `data/scripts_en_hi.md`):** Record and stream `6–10` uncut 60–90 s conversational calls through `StreamingSession` to validate real agent-turn silence stability, natural mild-irritation FAR, and `PriorClampedNormaliser` (`alpha = 0.04`) warmup during escalating distress.
+1. **Zero-Shot Indian Proxy & `AMR-NB 4.75k` Collapse:** On untouched `local_audio/` (`G.711`), `stressed` (`0/28`) and `resigned` (`0/28`) achieve `0.0%` recall (`R-HARDSHIP` inactive); under `AMR-NB 4.75k + 10 dB`, `angry` captures `25/32` calm clips (`UAR 0.2866`, contradiction acc `12.5%`). Requires native Indian multi-codec finetuning.
+2. **Low Call-Level Recall (`20.0%`) & Full-Call FAR (`16.67%`):** Full-call FAR sits above `12.39%` live Phase 2/3 break-even (`-₹20,256/10k` at `₹0` slippage); **Phase 1 Batch QA (`+₹35,000/10k`)** + Soft Bot Suppression bridges pre-pilot rollout safely.
+3. **Subgroup Sample Floors & Hindi Valence:** `IITKGP-SEHSC` test has only `4` unseen speakers (`2F+2M`, dominated by `IITKGP_10`), Hindi Valence CCC is `0.0851` (masked out of `l_av`), `local_audio/` has `n=1` female (`SPK_07`), Age `50+` has `n=1`, and Age `31–50` shows `10.0%` distress recall (`5` spk).
+4. **Reproducibility & Annotation Scope:** `cache_and_train_all.py` and `reproduce_all.py` are synced to `log_poe` with cold-start zero cross-clip leakage in `fairness.py`, distinct Tier-0 vs promoted UARs in `invariance.py` (`128-d` GRL probe on standalone `Tier0EGemapsMLP`), and completed 148-clip 3-rater blind Indian Krippendorff's α (`eval/indian_human_rater_report.json`); uncut 60–90 s live conversational calls remain deferred post-hackathon.
+5. **Deferred CRM Refinements (`DECISIONS.md` #D-09):** Generalized 2-axis fault/risk lattice (`R-DEESCALATION-FAILED → R-DISTRESS`), `R-HARDSHIP` `2-of-3` hysteresis, and `R-SILENCE-WAIT` streak decay remain explicitly logged for post-hackathon hardening.

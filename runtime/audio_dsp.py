@@ -17,8 +17,8 @@ SR_8K: int = 8_000
 SR_16K: int = 16_000
 WINDOW_SEC: float = 2.5
 HOP_SEC: float = 1.0
-WIN_SAMPLES_8K: int = int(SR_8K * WINDOW_SEC)   # 20,000 samples
-WIN_SAMPLES_16K: int = int(SR_16K * WINDOW_SEC) # 40,000 samples
+WIN_SAMPLES_8K: int = int(SR_8K * WINDOW_SEC)
+WIN_SAMPLES_16K: int = int(SR_16K * WINDOW_SEC)
 
 _SOS_TELEPHONY_8K = sig.butter(4, [300.0, 3400.0], btype="bandpass", fs=float(SR_8K), output="sos")
 
@@ -350,7 +350,7 @@ def extract_logmel_8k(win_8k: np.ndarray) -> np.ndarray:
         boundary="zeros",
         padded=True,
     )
-    power = (zxx.real * zxx.real + zxx.imag * zxx.imag).astype(np.float32)  # [257, 251]
+    power = (zxx.real * zxx.real + zxx.imag * zxx.imag).astype(np.float32)
     mel = _MEL_FB_8K @ power  # [64, 251], all 64 bands strictly active
     log_mel = np.log(np.maximum(mel, 1e-6)).astype(np.float32)
     mu = float(np.mean(log_mel))

@@ -16,12 +16,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from runtime.audio_dsp import (
-    SR_8K,
-    apply_telephony_bandpass_8k,
-    g711_alaw_codec,
-    g711_ulaw_codec,
-)
+from runtime.audio_dsp import SR_8K, apply_telephony_bandpass_8k
 
 
 def find_ffmpeg_exe() -> str | None:
@@ -113,32 +108,3 @@ def apply_burst_packet_loss(pcm_8k: np.ndarray, loss_rate: float = 0.03, frame_m
         else:
             i += 1
     return x
-
-
-def degrade_train_audio(pcm_8k: np.ndarray, variant: str, rng: np.random.Generator) -> np.ndarray:
-    bp = apply_telephony_bandpass_8k(pcm_8k)
-    if variant == "g711_ulaw":
-        cod = g711_ulaw_codec(bp)
-    elif variant == "amrnb_12.2k":
-        cod = apply_amrnb_codec_8k(bp, bitrate="12.2k")
-    else:
-        cod = bp
-    snr_db = float(rng.uniform(10.0, 20.0))
-    sig_rms = float(np.sqrt(np.mean(cod * cod) + 1e-12))
-    noise = rng.normal(0.0, sig_rms / (10.0 ** (snr_db / 20.0)), size=len(cod)).astype(np.float32)
-    return np.clip(cod + noise, -1.0, 1.0)
-
-
-def degrade_unseen_test_audio(pcm_8k: np.ndarray, variant: str, rng: np.random.Generator) -> np.ndarray:
-    bp = apply_telephony_bandpass_8k(pcm_8k)
-    if variant == "g711_alaw":
-        cod = g711_alaw_codec(bp)
-    elif variant == "amrnb_7.4k":
-        cod = apply_amrnb_codec_8k(bp, bitrate="7.4k")
-    elif variant == "amrnb_4.75k_babble_plc":
-        cod = apply_amrnb_codec_8k(bp, bitrate="4.75k")
-        cod = add_modulated_babble_noise(cod, snr_db=float(rng.uniform(5.0, 15.0)), rng=rng)
-        return apply_burst_packet_loss(cod, loss_rate=0.03, rng=rng)
-    else:
-        cod = g711_alaw_codec(bp)
-    return add_modulated_babble_noise(cod, snr_db=float(rng.uniform(8.0, 15.0)), rng=rng)

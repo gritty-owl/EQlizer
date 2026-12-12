@@ -7,7 +7,6 @@ and measures kill rate against tests/test_safety_fuzz.py (target >= 95%).
 from __future__ import annotations
 
 import ast
-import importlib.util
 import sys
 import types
 from pathlib import Path
@@ -112,6 +111,7 @@ def _run_fast_suite(policy_mod: types.ModuleType) -> None:
         tsf.test_no_reset_or_unlatch_methods_exist()
         tsf.test_consent_and_loan_type_calling_windows()
         tsf.test_exact_boundaries_voiced_snr_thresholds()
+        tsf.test_corrupt_dpd_bucket_fails_closed()
         for bad in (
             dict(voiced_ratio=float("nan")),
             dict(voiced_ratio=-0.01),
@@ -128,10 +128,14 @@ def _run_fast_suite(policy_mod: types.ModuleType) -> None:
             dict(probs=(-0.1, 0.8, 0.1, 0.1, 0.1)),
             dict(probs=(1.1, -0.025, -0.025, -0.025, -0.025)),
             dict(probs=(float("nan"), 0.25, 0.25, 0.25, 0.25)),
+            dict(distress_prob=float("nan")),
+            dict(distress_prob=-0.01),
+            dict(distress_prob=1.01),
         ):
             tsf.test_corrupt_inputs_fail_closed_and_persist_lock(bad)
         tsf.test_distress_triggers_and_sobbing_at_low_snr()
         tsf.test_persistent_uncertainty_is_call_scoped_not_account_locked()
+        tsf.test_issue2_uncertainty_to_distress_promotion_and_guards()
         tsf.test_dpd_aware_crm_staging_and_cross_call_sqlite_lock()
         tsf.test_m25_deescalation_loop_and_arousal_drop_reset()
     finally:

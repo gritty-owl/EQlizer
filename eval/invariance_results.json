@@ -6,7 +6,7 @@
   "matched_text_ablation": {
     "text_only_baseline_uar": 0.25,
     "eqlizer_promoted_uar": 0.4289,
-    "eqlizer_tier0_uar": 0.4289,
+    "eqlizer_tier0_uar": 0.4249,
     "uar_gain_over_text": 0.1789
   },
   "time_reversed_stability": {
@@ -21,11 +21,13 @@
   },
   "bottleneck_128d_grl_ablation": {
     "bottleneck_dim": 128,
+    "ablation_architecture": "Tier0EGemapsMLP_128d_bottleneck",
     "chance_accuracy": 0.0833,
-    "no_grl_lambda0_probe_accuracy": 0.482,
-    "with_grl_probe_accuracy": 0.3385,
-    "bottleneck_excess_leakage_reduction_pct": 35.98,
-    "no_grl_test_uar": 0.3912,
-    "with_grl_test_uar": 0.3977
+    "no_grl_lambda0_probe_accuracy": 0.4683,
+    "with_grl_probe_accuracy": 0.358,
+    "bottleneck_excess_leakage_reduction_pct": 28.64,
+    "no_grl_test_uar": 0.3949,
+    "with_grl_test_uar": 0.4047,
+    "note": "Controlled lambda=0 vs lambda=0.35 GRL ablation on the standalone Tier-0 128-d neural bottleneck; the promoted runtime ensemble combines Dual-Branch NN with HistGBDT ONNX heads."
   }
 }

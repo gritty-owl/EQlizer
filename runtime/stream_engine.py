@@ -18,7 +18,6 @@ from runtime.audio_dsp import (
     SR_8K,
     SobbingSafeVADTracker,
     WIN_SAMPLES_8K,
-    sanitize_headroom_8k,
 )
 from runtime.audit_store import DPDPAuditStore
 from runtime.dispatcher import ActionDispatcher, HandoffPacket
@@ -53,11 +52,11 @@ class StubAcousticPredictor:
         # Construct smooth 5-class logits from acoustic energy + tremor modulation
         logits = np.array(
             [
-                1.8 - 2.0 * max(arousal, 0.0) - 1.5 * max(mod_cv - 0.6, 0.0),      # calm_cooperative
-                0.6 + 1.6 * max(arousal, 0.0) - 0.8 * max(mod_cv - 0.9, 0.0),      # stressed
-                0.2 + 2.2 * max(arousal - 0.35, 0.0),                              # angry
-                0.3 + 1.5 * max(-arousal - 0.25, 0.0),                             # resigned
-                0.1 + 2.8 * max(mod_cv - 0.65, 0.0) + 1.2 * max(-valence - 0.3, 0.0),  # distressed
+                1.8 - 2.0 * max(arousal, 0.0) - 1.5 * max(mod_cv - 0.6, 0.0),
+                0.6 + 1.6 * max(arousal, 0.0) - 0.8 * max(mod_cv - 0.9, 0.0),
+                0.2 + 2.2 * max(arousal - 0.35, 0.0),
+                0.3 + 1.5 * max(-arousal - 0.25, 0.0),
+                0.1 + 2.8 * max(mod_cv - 0.65, 0.0) + 1.2 * max(-valence - 0.3, 0.0),
             ],
             dtype=np.float64,
         )
@@ -105,6 +104,7 @@ class StreamingSession:
             cfg=gate_cfg,
             account_locked=(active_lock is not None),
             prior_lock_reason=(active_lock["reason_code"] if active_lock else None),
+            prior_lock_id=(active_lock["id"] if active_lock else None),
         )
         self.ema_alpha = ema_alpha
         self.ui_hold_sec = ui_hold_sec
@@ -144,8 +144,13 @@ class StreamingSession:
                 mono_bleed_warning=mono_bleed_warning,
             )
             dec = self.gate.decide(obs, self.ctx)
-            self.audit_store.log_decision(self.ctx, dec)
-            return StepOutput(obs, dec, None, dec.action)
+            self.audit_store.log_decision(self.ctx, dec, legal_hold=dec.account_locked_sqlite)
+            pkt = (
+                self.dispatcher.build_handoff_packet(self.ctx, obs, dec)
+                if (dec.latched_in_call or dec.crm_staged_action is not None)
+                else None
+            )
+            return StepOutput(obs, dec, pkt, dec.action)
 
         if self.apply_dsp:
             # Causal narrowband bandpass + peak clip guard only (never per-1s-chunk RMS boost,

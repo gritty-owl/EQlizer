@@ -88,7 +88,9 @@ Figure saved to `report/figs/amr_nb_distortion_audit.png`.
 
 ---
 
-## #D-07 — Curated `IITKGP-SEHSC` Hindi Integration & Gender Distress Fairness Remediation (11 Dec 2026)
+## #D-07 — Historical v3.1 Corpus Curated Split Note (Superseded in v3.3)
+
+> **Historical Status Note:** The v3.1 configuration below used `IITKGP-SEHSC` `4 train / 0 val / 6 test` (`1,848` clips) and linear ensemble reporting (`tau=0.45`). In **v3.3–v3.3.2**, `data/splits.py` was tightened to a leak-free **4 train (`2F+2M`) / 2 val (`1F+1M`) / 4 test (`2F+2M`)** speaker-disjoint split (`11,083` base rows; `20,538` train views / `1,580` val / `1,937` test), `low_speaker_sample_warning: true` was restored on all Indian slices, and headline metrics were moved to `#D-08`. Keep `#D-07` text below strictly as historical design context for the corpus integration.
 
 ### Motivation
 Prior to `IITKGP-SEHSC` integration, EQlizer exhibited two fairness/data-integrity weaknesses:
@@ -112,3 +114,54 @@ From the `12,000`-clip `IITKGP-SEHSC` Hindi corpus (`10` speakers × `10` sessio
 - **Public English (`CREMA-D + RAVDESS`) Gender Distress Recall $\Delta_{\max}$:** `24.43 pp` (`43.48%` F vs. `19.05%` M) → **`9.22 pp`** (`44.93%` F vs. `35.71%` M — male recall nearly doubled without degrading female recall).
 - **Indian Held-Out Benchmark (`13` unseen speakers: `9M + 4F`, `652` clips):** `low_speaker_sample_warning: false`; Gender UAR $\Delta = 2.67\text{ pp}$ (`G.711`) / `4.00 pp` (`AMR-NB 4.75k + 10 dB`); Gender Distress Recall $\Delta = 4.14\text{ pp}$ (`G.711`) / `7.46 pp` (`AMR-NB`); zero-shot `Dual-Branch` UAR on untouched `local_audio/` improved `0.3411` → **`0.4277`**.
 - **Call-Level Operating Point (`eval/operating_point_sweep.json`):** Distress recall rose `30.0%` → **`36.67%`** (`@ 16.67%` FAR, `tau=0.45, tau_hi=0.75, k=3, n=5`), lifting held-out net value from `+₹61,976` to **`+₹66,194`** per 10k calls.
+
+---
+
+## #D-08 — v3.3.2 Val-Only Calibration, Paired Bootstrap & Operating Point (12 Dec 2026)
+
+- **Promoted Runtime Ensemble (`models/ensemble_config.json`):** Dual-Branch v3 (`8 kHz` Log-Mel SE-ResNet/BiGRU + `93-d` Prior-Clamped eGeMAPS) blended via `log_poe` with `<1 ms` HistGBDT ONNX heads (`w_gbdt_cls=0.55`, `w_gbdt_bin=0.65`, `T_gbdt=0.7664`, `gbdt5_runtime_temp_scale=1.0`), verified on `val` (`n=1,580`) with zero `local_audio` tuning.
+- **Paired Speaker Bootstrap (`2,000` draws, `18` EN test spk, `eval/stage1_calibration_results.json`):** `Log-PoE` (`0.4822`) vs `eGeMAPS+LogReg` (`0.4941` / `0.4764` traj) is a statistical tie (`Δ=+0.0035, CI=[-0.0562, +0.0678], p=0.953`), whereas `GBDT` (`0.4954`) significantly beats standalone `Dual-Branch NN` (`0.4330, Δ=+0.0595, p=0.011`).
+- **Principled Issue 1 Entropy Guard (`val`-only):** Calibrated `entropy_abstain_floor = 0.03` from the lower tail (`min p10 = 0.0352` across 6 clean/G.711/AMR-NB degraded `val` views) paired with `max_norm_entropy = 0.90`, cutting mean `val` calm false-abstention in half (`7.35% → 3.43%`) and eliminating the `calm_ptp_amrnb_babble` false `R-PERSISTENT-UNCERTAINTY` latch without curve-fitting or raising `T_gbdt`.
+- **Operating Point & Unit Economics (`1.5%` prevalence, `r_prevent = 10%`):** `n_val_per_cls = 34` constrained sweep (`FAR <= 12%`) selected `tau=0.325, tau_hi=0.55, k=3, n=5`. Held-out test (`n=30+30`): **`20.00%`** recall (`[9.5%, 37.3%]`) @ **`16.67%`** full-call FAR (`[7.3%, 33.6%]`, `1.79%` precision, `−₹20,256/10k` at `₹0` slippage) / **`11.67%`** exposure FAR (`2.54%` precision, `+₹3,384/10k` at `₹0` slippage), `4.38 s` median latch. Because break-even FAR at `₹0` slippage is **`12.39%`**, **Phase 1 Standalone Batch QA (`+₹35,000/10k`)** + **Soft Bot Suppression** are separated cleanly from auto-freeze (`−₹2.84L..−₹4.31L/10k` @ `₹250` slippage).
+
+---
+
+## #D-09 — Hardened Thin-Slice CRM Staging & Known Limitations (12 Dec 2026)
+
+- **Single Source of Truth (`runtime/crm_policy.py`, `POLICY_VERSION = "eqlizer-crm-policy-v1.0"`):** Parameterized NBFC internal collection-risk policy bands (`0..79`, `80..88`, `89..90`, `>=91` exact DPD days) with config invariants (`cooloff_days >= 1`, `0 < npa_cliff <= npa_threshold - 2`, `same_day_hours <= priority_callback_hours <= 48.0`), zero TTLs encoded in stage codes/endpoints, and lean `SafetyGate` AST mutation coverage (`119/119 = 100.0%`).
+- **Lock Lifecycle & Hash Idempotency (`runtime/audit_store.py`, `runtime/dispatcher.py`):** `log_decision()` inserts a one-shot `SOFT_BOT_SUPPRESSION` (`24 h`) lock via `INSERT OR IGNORE` on `UNIQUE(borrower_token, source_call_id)` (never resurrected mid-call after `supervisor_resolve_lock()` `UPDATE`), upgraded to hard cool-off/review only on 1-click `confirm_crm_action()` with SHA-256 business-intent `request_hash` (`CONFIRMED_LOCAL`, `Idempotency-Key`), context drift check, `PRAGMA synchronous=FULL`, `BEGIN IMMEDIATE`, and symmetric per-call retention across all 4 tables under `legal_hold=1`.
+- **Batch QA Compliance (`runtime/batch_qa.py`):** `ivr_consented_borrower` mode requires `--consent-manifest` by default (failing closed unless `--allow-demo-unmanifested` is passed explicitly for dry runs), and `agent_conduct_only` runs dedicated hostility/clarity evaluation on isolated stereo channel 1 (`R-AGENT-*`, `cross_call_lock=False`) without invoking borrower distress `SafetyGate` or locks.
+- **Issue 2 & Deferred Scope:** Narrow one-time `R-PERSISTENT-UNCERTAINTY → R-DISTRESS` promotion implemented (`R-CORRUPT-STATE` remains absorbing); generalized two-axis fault/risk lattice (`R-DEESCALATION-FAILED → R-DISTRESS`), `R-HARDSHIP` 2-of-3 hysteresis (`DPD > 90` credit-review guard is active), and `R-SILENCE-WAIT` streak decay are deferred post-freeze and documented as known limitations.
+
+---
+
+## #D-10 — Evaluation Rigour & Reproducibility Sync (12 Dec 2026)
+
+- **`train/cache_and_train_all.py` Sync:** Updated test evaluation to match runtime `log_poe` blending (`_poe_cls`/`_poe_bin`), masked `abs_loud_cols` inputs to `hgb5`, emitted full `ensemble_config.json` metadata (`blend_mode`, `bin_blend_mode`, `gbdt5_runtime_temp_scale`, `gbdt5_dropped_abs_loudness_cols`), and recorded Hindi neutral confusion rates cleanly.
+- **`eval/fairness.py` Zero Cross-Clip Leakage:** Removed `transform_speaker_corpus(..., simulate_call_resets=False)` on held-out test clips in favor of independent per-clip cold-start normalisation (`normaliser_mode: per_clip_cold_start_zero_cross_clip_leakage`).
+- **`eval/invariance.py` & `eval/reproduce_all.py`:** Evaluated `OnnxTier0Predictor` independently on matched-text windows (`eqlizer_tier0_uar = 0.4249` vs `eqlizer_promoted_uar = 0.4289`), explicitly labeled `Tier0EGemapsMLP_128d_bottleneck` on the controlled `128-d` GRL ablation (`0.4683 -> 0.3580`, `28.64%` excess drop), and wired optional `--full-sweep` + local Indian eval + human-rater ingestion cleanly into `make reproduce`.
+
+---
+
+## #D-11 — 3-Rater Blind Indian Annotation & Pass-2 Scale Clarification (12 Dec 2026)
+
+- **Strict Audio-Only Blinding (`local_audio/`, `n=148` clips, `7` spk `6M+1F`):** All 3 raters (`R1`, `R2`, `R3`) completed 100% of clips (`444` ratings total) in exact deterministic per-rater shuffled `seed=42` order with zero filename/speaker leakage (`eval/annotate_cli.py`).
+- **Transparent Pass-1 → Pass-2 Scale-Clarification Provenance (archived in `eval/indian_human_rater_report.json`):**
+  - Pass-1 raw uncovered an instrument-clarity flaw in Valence on `angry`: several raters mapped `+0.8` ("Cheerful") as *high intensity* instead of negative pleasantness (`Pass-1 Valence α = 0.4777` overall; `0.7426` on non-angry vs `-0.2561` on angry).
+  - Fixed UI labels (`-0.4 = Anxious / Irritated / Angry`, `+0.8 = Cheerful / Happy (never angry)`) + inline sign-mismatch confirmation guard right above `Save & Next`, and ran strictly blind `--recheck-flagged` Pass-2 mixing flagged clips with randomized calm decoys (`R1`: `31` flagged + `10` decoys; `R2`: `9` + `5`; `R3`: `3` + `5`), permanently archiving Pass-1 vs. Pass-2 summary metrics in `eval/indian_human_rater_report.json` (`0` remaining flags across all 3 raters).
+  - Calm decoy test-retest consistency: `R1` (`n=10`: `100%` state exact, `A_MAE=0.00`, `V_MAE=0.40`), `R2` (`n=5`: `80%` state exact, `A_MAE=0.08`, `V_MAE=0.08`), `R3` (`n=5`: `40%` state exact, `A_MAE=0.24`, `V_MAE=0.16`).
+- **Krippendorff's α (Pass-1 Raw → Pass-2 Scale-Clarified, `eval/indian_human_rater_report.json`):**
+  - **Arousal (interval):** `0.8097` → **`0.8167`** (`EN 0.8694`, `HI 0.7579`, excl. `SPK_07` `0.8365`).
+  - **Binary Distressed (`idx=4`, nominal):** `0.8289` → **`0.8409`** (`EN 0.8436`, `HI 0.8388`, excl. `SPK_07` `0.8859`).
+  - **Binary Distressed + Resigned (`idx∈{3,4}`):** `0.7615` → **`0.7719`** (excl. `SPK_07` `0.8171`).
+  - **5-Class State (nominal):** `0.6535` → **`0.6931`** (`99` unanimous 3/3, `43` 2/3 majority, `6` 3-way ties; excl. `SPK_07` `0.7454`).
+  - **Valence (interval):** `0.4777` → **`0.6892`** (`EN 0.6427`, `HI 0.7406`, excl. `SPK_07` `0.7159`).
+- **Scientific Insights Explaining Model Limits:**
+  1. **`8/8` (`100%`) Contradiction Unanimity:** All 3 blind raters unanimously matched the elicited vocal prosody despite contradictory words across all 4 EN + 4 HI contradiction clips.
+  2. **Human Ceiling on `resigned` (`ML-01`):** Human majority matched elicited prompts at `77.03%` acc / `76.07%` UAR (`calm_cooperative 1.000`, `distressed 0.875`, `angry 0.821`, `stressed 0.679`, **`resigned 0.429`** — over half heard as calm).
+  3. **`SPK_07` (Sole Female, `n=20`) Acting Flatness:** Blind raters achieved only `α_A=0.1545, α_V=0.1514, α_5cls=0.1414, α_bin4=-0.0536` (`4` ties) on `SPK_07`, proving the `local_audio` female recall gap reflects understated single-speaker acting rather than pure model gender bias.
+- **Model vs Pass-2 Human Ground Truth (`data/ingest_indian.py`, zero tuning on `local_audio/`):**
+  - **All `148` zero-shot:** Arousal CCC `0.5247` (`0.3904` raw), Valence CCC `0.3579` (`0.2974` raw), 5-Class UAR `0.3766` (`0.3907` excl. ties, CI `[0.3195, 0.4255]`), Binary Distress (`n_pos=30`) AUROC **`0.7554`**, PR-AUC `0.4578`, Rec@`0.325` `66.67%`, Clip FAR `31.36%`.
+  - **Held-out `SPK_03..07` (`n=104`, 2-spk affine cal on `SPK_01..02`):** Arousal CCC **`0.5093`** (`0.3765` raw), Valence CCC **`0.2879`** (`0.2300` raw), 5-Class UAR **`0.3482`** (`0.3724` excl. ties, CI `[0.2714, 0.4074]`), Binary Distress (`n_pos=18`) AUROC **`0.6848`**, PR-AUC `0.3205`, Rec@`0.325` `61.11%`, Clip FAR `31.40%`.
+
+

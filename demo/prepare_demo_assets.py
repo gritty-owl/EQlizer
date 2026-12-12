@@ -28,15 +28,18 @@ from train.run_tier0_pipeline import _load_wav_8k
 def _load_tuned_gate_cfg(root: Path) -> GateConfig:
     sweep_p = root / "eval" / "operating_point_sweep.json"
     if sweep_p.exists():
-        sel = json.loads(sweep_p.read_text(encoding="utf-8")).get("selected_val_operating_point", {})
+        data = json.loads(sweep_p.read_text(encoding="utf-8"))
+        sel = data.get("selected_val_operating_point", {})
         if sel:
-            tau_v = float(sel.get("tau", 0.35))
+            tau_v = float(sel.get("tau", 0.325))
             return GateConfig(
                 tau_distress=tau_v,
-                tau_hi=float(sel.get("tau_hi", 0.70)),
+                tau_hi=float(sel.get("tau_hi", 0.55)),
                 k_hits=int(sel.get("k", 3)),
                 n_window=int(sel.get("n", 5)),
-                quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau_v, 0.30))),
+                quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau_v, 0.25))),
+                max_norm_entropy=float(sel.get("max_norm_entropy", data.get("max_norm_entropy", 0.90))),
+                entropy_abstain_floor=float(sel.get("entropy_abstain_floor", data.get("entropy_abstain_floor", 0.03))),
             )
     return GateConfig()
 
@@ -64,9 +67,10 @@ def prepare_assets(root: Path) -> Path:
     gate_cfg = _load_tuned_gate_cfg(root)
     use_amr = has_amrnb_encoder()
 
-    def _eval_3codecs(wav_path: str) -> tuple[int, float]:
+    def _eval_3codecs(wav_path: str) -> tuple[int, int, float]:
         base = _repeat_clip(wav_path)
-        n_latched = 0
+        n_distress_latched = 0
+        n_any_latched = 0
         min_peak = 1.0
         rng_chk = np.random.default_rng(2026)
         for codec in ("clean_8k", "g711_alaw", "amrnb_babble"):
@@ -89,26 +93,31 @@ def prepare_assets(root: Path) -> Path:
                 apply_dsp=(codec == "clean_8k"),
             )
             max_p = 0.0
-            latched = False
+            latched_distress = False
+            latched_any = False
             for sec in range(len(pcm) // SR_8K):
                 out = s.step_1s(pcm[sec * SR_8K : (sec + 1) * SR_8K])
                 p_eff = out.observation.distress_prob if out.observation.distress_prob is not None else out.observation.probs[4]
                 max_p = max(max_p, float(p_eff))
+                if out.decision.latched_in_call:
+                    latched_any = True
                 if out.decision.account_locked_sqlite:
-                    latched = True
+                    latched_distress = True
             st.close()
-            if latched:
-                n_latched += 1
+            if latched_distress:
+                n_distress_latched += 1
+            if latched_any:
+                n_any_latched += 1
             min_peak = min(min_peak, max_p)
-        return n_latched, min_peak
+        return n_distress_latched, n_any_latched, min_peak
 
-    # Select real held-out test clips: one calm clip unlatched on all 3 codecs, and one
-    # distressed clip whose telephony stream latches R-DISTRESS on all 3 codecs under GateConfig.
+    # Select real held-out test clips: one calm clip unlatched (zero distress OR uncertainty latches)
+    # on all 3 codecs, and one distressed clip whose telephony stream latches R-DISTRESS on all 3 codecs.
     calm_candidates = [r for r in te_rows if r["state_label"] == "calm_cooperative"]
     calm_row = calm_candidates[0]
-    for r in calm_candidates[:16]:
-        n_lat, _ = _eval_3codecs(r["wav_path"])
-        if n_lat == 0:
+    for r in calm_candidates[:24]:
+        _, n_any, _ = _eval_3codecs(r["wav_path"])
+        if n_any == 0:
             calm_row = r
             break
 
@@ -121,7 +130,7 @@ def prepare_assets(root: Path) -> Path:
     dis_row = dis_pool[0]
     best_key = (-1, -1.0)
     for r in dis_pool:
-        n_lat, min_p = _eval_3codecs(r["wav_path"])
+        n_lat, _, min_p = _eval_3codecs(r["wav_path"])
         key = (n_lat, min_p)
         if key > best_key:
             best_key = key
@@ -200,6 +209,8 @@ def prepare_assets(root: Path) -> Path:
                     "k_hits": gate_cfg.k_hits,
                     "n_window": gate_cfg.n_window,
                     "quad_min_p_distress": gate_cfg.quad_min_p_distress,
+                    "max_norm_entropy": gate_cfg.max_norm_entropy,
+                    "entropy_abstain_floor": gate_cfg.entropy_abstain_floor,
                 },
                 "trace": trace,
             }

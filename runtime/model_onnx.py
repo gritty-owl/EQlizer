@@ -36,43 +36,6 @@ class OnnxTier0Predictor:
         return a, v, p_tuple
 
 
-class OnnxTier1Predictor:
-    """CPU ONNX Runtime predictor for Tier-1 (WavLM L0-L6 FP32 + Fusion Head)."""
-
-    def __init__(
-        self,
-        wavlm_onnx_path: str | Path,
-        head_onnx_path: str | Path,
-        n_threads: int = 4,
-    ) -> None:
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = n_threads
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.wavlm_sess = ort.InferenceSession(
-            str(wavlm_onnx_path), sess_options=opts, providers=["CPUExecutionProvider"]
-        )
-        head_opts = ort.SessionOptions()
-        head_opts.intra_op_num_threads = 2
-        head_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        self.head_sess = ort.InferenceSession(
-            str(head_onnx_path), sess_options=head_opts, providers=["CPUExecutionProvider"]
-        )
-
-    def predict(
-        self,
-        win_8k: np.ndarray,
-        win_16k: np.ndarray,
-        norm_feat_93: np.ndarray,
-    ) -> tuple[float, float, tuple[float, float, float, float, float]]:
-        wav = np.asarray(win_16k, dtype=np.float32).reshape(1, -1)
-        eg = np.asarray(norm_feat_93, dtype=np.float32).reshape(1, 93)
-        ssl_states = self.wavlm_sess.run(None, {"wav_16k": wav})[0]
-        av, probs = self.head_sess.run(None, {"egemaps_93": eg, "ssl_l2_l6": ssl_states})
-        a, v = float(av[0, 0]), float(av[0, 1])
-        p_tuple = tuple(float(x) for x in probs[0])
-        return a, v, p_tuple
-
-
 class OnnxDualBranchPredictor:
     """CPU ONNX Runtime predictor for Native 8 kHz Dual-Branch Model + Optional <1 ms GBDT Ensemble."""
 
@@ -95,6 +58,9 @@ class OnnxDualBranchPredictor:
         self._gbdt_bin_sess: ort.InferenceSession | None = None
         self.w_gbdt_cls: float = 0.0
         self.w_gbdt_bin: float = 0.0
+        self.blend_mode: str = "log_poe"
+        self.bin_blend_mode: str = "log_poe"
+        self.gbdt5_runtime_temp_scale: float = 1.0
         self.has_gbdt_ensemble: bool = False
 
         if use_ensemble:
@@ -111,6 +77,9 @@ class OnnxDualBranchPredictor:
                 self._gbdt_bin_sess = ort.InferenceSession(str(gb_p), sess_options=g_opts, providers=["CPUExecutionProvider"])
                 self.w_gbdt_cls = float(cfg.get("w_gbdt_cls", 0.45))
                 self.w_gbdt_bin = float(cfg.get("w_gbdt_bin", 0.45))
+                self.blend_mode = str(cfg.get("blend_mode", "log_poe")).lower()
+                self.bin_blend_mode = str(cfg.get("bin_blend_mode", "log_poe")).lower()
+                self.gbdt5_runtime_temp_scale = max(float(cfg.get("gbdt5_runtime_temp_scale", 1.0)), 0.1)
                 self.has_gbdt_ensemble = True
 
     def predict_from_features(self, norm_feat_93: np.ndarray, mel_tensor: np.ndarray):
@@ -126,22 +95,36 @@ class OnnxDualBranchPredictor:
 
         if self.has_gbdt_ensemble and self._gbdt5_sess is not None and self._gbdt_bin_sess is not None:
             p_g5 = self._gbdt5_sess.run(None, {"egemaps_93": eg})[0][0].astype(np.float64)
+            if abs(self.gbdt5_runtime_temp_scale - 1.0) > 1e-6:
+                # Rescale GBDT softmax temperature at runtime (log-prob scaling == T_old / T_new)
+                lp_g5 = np.log(np.clip(p_g5, 1e-9, 1.0)) * self.gbdt5_runtime_temp_scale
+                lp_g5 = lp_g5 - float(np.max(lp_g5))
+                p_g5 = np.exp(lp_g5)
+                p_g5 = p_g5 / max(float(np.sum(p_g5)), 1e-9)
+
             p_gb = float(self._gbdt_bin_sess.run(None, {"egemaps_93": eg})[0][0, 0])
             wc = self.w_gbdt_cls
             wb = self.w_gbdt_bin
-            # Bayesian Product-of-Experts (log-space) blend: preserves calibrated sharpness without
-            # linear-mixture entropy inflation, while lifting UAR & Binary Distress AUROC/PR-AUC.
-            p_nn_c = np.clip(probs, 1e-6, 1.0)
-            p_g5_c = np.clip(p_g5, 1e-6, 1.0)
-            log_p = (1.0 - wc) * np.log(p_nn_c) + wc * np.log(p_g5_c)
-            log_p = log_p - float(np.max(log_p))
-            probs = np.exp(log_p)
-            probs = probs / max(float(np.sum(probs)), 1e-9)
 
-            b_nn_c = float(np.clip(p_bin_nn, 1e-6, 1.0 - 1e-6))
-            b_gb_c = float(np.clip(p_gb, 1e-6, 1.0 - 1e-6))
-            log_b = (1.0 - wb) * float(np.log(b_nn_c / (1.0 - b_nn_c))) + wb * float(np.log(b_gb_c / (1.0 - b_gb_c)))
-            p_bin = float(1.0 / (1.0 + np.exp(-np.clip(log_b, -20.0, 20.0))))
+            if self.blend_mode == "linear":
+                probs = (1.0 - wc) * np.clip(probs, 0.0, 1.0) + wc * np.clip(p_g5, 0.0, 1.0)
+                probs = probs / max(float(np.sum(probs)), 1e-9)
+            else:
+                # Bayesian Product-of-Experts (log-space) blend
+                p_nn_c = np.clip(probs, 1e-6, 1.0)
+                p_g5_c = np.clip(p_g5, 1e-6, 1.0)
+                log_p = (1.0 - wc) * np.log(p_nn_c) + wc * np.log(p_g5_c)
+                log_p = log_p - float(np.max(log_p))
+                probs = np.exp(log_p)
+                probs = probs / max(float(np.sum(probs)), 1e-9)
+
+            if self.bin_blend_mode == "linear":
+                p_bin = float(np.clip((1.0 - wb) * p_bin_nn + wb * p_gb, 0.0, 1.0))
+            else:
+                b_nn_c = float(np.clip(p_bin_nn, 1e-6, 1.0 - 1e-6))
+                b_gb_c = float(np.clip(p_gb, 1e-6, 1.0 - 1e-6))
+                log_b = (1.0 - wb) * float(np.log(b_nn_c / (1.0 - b_nn_c))) + wb * float(np.log(b_gb_c / (1.0 - b_gb_c)))
+                p_bin = float(1.0 / (1.0 + np.exp(-np.clip(log_b, -20.0, 20.0))))
             return a, v, tuple(float(x) for x in probs), p_bin
 
         p_tuple = tuple(float(x) for x in probs)

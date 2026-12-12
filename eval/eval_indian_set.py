@@ -41,13 +41,15 @@ def _load_deployed_gate_cfg(root: Path) -> GateConfig:
         d = json.loads(sweep_p.read_text(encoding="utf-8"))
         sel = d.get("selected_val_operating_point", {})
         if sel:
-            tau = float(sel.get("tau", 0.35))
+            tau = float(sel.get("tau", 0.325))
             return GateConfig(
                 tau_distress=tau,
-                tau_hi=float(sel.get("tau_hi", 0.70)),
+                tau_hi=float(sel.get("tau_hi", 0.55)),
                 k_hits=int(sel.get("k", 3)),
                 n_window=int(sel.get("n", 5)),
-                quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau, 0.30))),
+                quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau, 0.25))),
+                max_norm_entropy=float(sel.get("max_norm_entropy", d.get("max_norm_entropy", 0.90))),
+                entropy_abstain_floor=float(sel.get("entropy_abstain_floor", d.get("entropy_abstain_floor", 0.03))),
             )
     return GateConfig()
 

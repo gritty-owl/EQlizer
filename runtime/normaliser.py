@@ -59,7 +59,7 @@ class PriorClampedNormaliser:
 
     @property
     def output_dim(self) -> int:
-        return len(self.priors.mu_pop) + len(self._anat_idx)  # 88 + 5 = 93-d
+        return len(self.priors.mu_pop) + len(self._anat_idx)
 
     def transform(self, feat_88: np.ndarray, is_voiced: bool = True) -> np.ndarray:
         x = np.asarray(feat_88, dtype=np.float32).reshape(-1)
