@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EQlizer Live Guardrail Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      background-color: #09090b;
+      color: #f4f4f5;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    .font-mono { font-family: 'JetBrains Mono', ui-monospace, monospace; }
+    .surface {
+      background-color: #111113;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .scrollbar-thin::-webkit-scrollbar { width: 5px; }
+    .scrollbar-thin::-webkit-scrollbar-track { background: transparent; }
+    .scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 9999px; }
+  </style>
+</head>
+<body class="h-screen overflow-hidden flex flex-col selection:bg-zinc-700 selection:text-white">
+
+  <!-- Top Bar (56px) -->
+  <header class="h-14 shrink-0 border-b border-white/[0.08] bg-[#09090b]/95 px-5 flex items-center justify-between gap-4 z-20">
+    <div class="flex items-center gap-3 min-w-0">
+      <div class="h-7 w-7 rounded-md bg-white/[0.06] border border-white/[0.1] flex items-center justify-center text-xs font-semibold text-zinc-100">EQ</div>
+      <span class="text-sm font-semibold tracking-tight text-zinc-100 truncate">EQlizer Live Guardrail Console</span>
+      <div class="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.07] text-[11px]">
+        <span id="wsDot" class="h-1.5 w-1.5 rounded-full bg-rose-500"></span>
+        <span id="wsStatusText" class="text-zinc-400">Offline</span>
+      </div>
+    </div>
+
+    <div class="flex items-center gap-2.5">
+      <!-- Compact Telemetry Readout -->
+      <div id="topReadout" class="hidden md:flex items-center gap-2 px-3 py-1 rounded-md bg-[#111113] border border-white/[0.08] text-[11px] font-mono text-zinc-400">
+        <span>EQ <strong id="pillEqLatency" class="text-zinc-200 font-medium">--ms</strong></span>
+        <span class="text-zinc-600">&middot;</span>
+        <span>Turn <strong id="pillTurnLatency" class="text-zinc-200 font-medium">--ms</strong></span>
+        <span class="text-zinc-600">&middot;</span>
+        <strong id="pillEngine" class="text-emerald-400 font-medium uppercase">--</strong>
+        <span class="text-zinc-600">&middot;</span>
+        <strong id="pillTts" class="text-sky-400 font-medium uppercase">--</strong>
+      </div>
+
+      <!-- 1-Click DPDP Consent Pill -->
+      <button id="btnQuickConsent" class="px-2.5 py-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 text-xs font-medium flex items-center gap-1.5 hover:bg-emerald-500/15 transition">
+        <span id="quickConsentDot" class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+        <span id="quickConsentText">DPDP Consent ON</span>
+      </button>
+
+      <!-- Compliance Drawer Toggle -->
+      <button id="btnOpenDrawer" class="px-3 py-1.5 rounded-md surface hover:bg-white/[0.06] text-xs font-medium text-zinc-300 transition">
+        Compliance
+      </button>
+
+      <!-- Start / End Call -->
+      <button id="btnCallToggle" class="px-4 py-1.5 rounded-md bg-zinc-100 hover:bg-white text-zinc-950 text-xs font-semibold transition">
+        Start Call
+      </button>
+    </div>
+  </header>
+
+  <!-- Main 2-Column Stage (65% Left / 35% Right) -->
+  <main class="flex-1 min-h-0 p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 max-w-[1600px] w-full mx-auto">
+
+    <!-- LEFT / MAIN COLUMN (65% -> 8 cols): Safety Strip + Transcript + Control Dock -->
+    <section class="lg:col-span-8 flex flex-col gap-3 min-h-0">
+
+      <!-- SafetyGate Status Strip -->
+      <div id="safetyBanner" class="shrink-0 rounded-lg px-4 py-3 border border-emerald-500/25 bg-emerald-500/[0.06] transition-colors duration-200">
+        <div class="flex items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span id="bannerIcon" class="h-2 w-2 rounded-full bg-emerald-400 shrink-0"></span>
+            <span id="bannerTitle" class="text-xs font-semibold tracking-wide text-emerald-300 uppercase truncate">COLLECTIONS ACTIVE</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <span id="bannerEmotionPill" class="px-2 py-0.5 rounded bg-black/30 border border-white/[0.08] font-mono text-[11px] text-zinc-300">calm_cooperative</span>
+            <span id="bannerLockPill" class="hidden px-2 py-0.5 rounded bg-rose-600 text-white font-mono text-[11px] font-semibold">LOCKED</span>
+          </div>
+        </div>
+        <p id="bannerDirective" class="mt-1 text-xs text-zinc-400 leading-snug truncate">
+          Ready to start call. SafetyGate enforces RBI calling windows, DPDP consent, and 1 Hz distress latching.
+        </p>
+      </div>
+
+      <!-- Live Conversation Feed -->
+      <div class="surface rounded-lg flex-1 min-h-0 flex flex-col">
+        <div class="px-4 py-2.5 border-b border-white/[0.06] flex items-center justify-between shrink-0">
+          <span class="text-xs font-medium text-zinc-400">Conversation</span>
+          <div class="flex items-center gap-2 text-[11px] text-zinc-400">
+            <span id="liveStateDot" class="h-1.5 w-1.5 rounded-full bg-zinc-600"></span>
+            <span id="liveStateText">Standby</span>
+          </div>
+        </div>
+
+        <div id="chatFeed" class="flex-1 overflow-y-auto scrollbar-thin p-4 space-y-3">
+          <div class="h-full flex items-center justify-center text-xs text-zinc-500">
+            Press <span class="mx-1 text-zinc-300 font-medium">Start Call</span> to begin hands-free voice-to-voice streaming, or open <span class="mx-1 text-zinc-300 font-medium">Backup Clip</span> below.
+          </div>
+        </div>
+
+        <!-- Bottom Call Control Dock -->
+        <div class="p-3 border-t border-white/[0.06] bg-[#0c0c0e] rounded-b-lg flex flex-wrap items-center gap-2.5 shrink-0 relative">
+          <!-- Waveform + Mic Badge -->
+          <div class="flex items-center gap-2 flex-1 min-w-[180px] bg-[#09090b] border border-white/[0.07] rounded-md px-2.5 py-1.5">
+            <span id="micBadge" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 shrink-0">IDLE</span>
+            <canvas id="micWaveform" width="220" height="28" class="w-full h-7"></canvas>
+          </div>
+
+          <!-- Hands-Free / PTT Toggle -->
+          <div class="flex items-center bg-[#09090b] border border-white/[0.07] rounded-md p-0.5 text-[11px]">
+            <button id="btnModeHandsFree" class="px-2.5 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition">Hands-Free</button>
+            <button id="btnModePtt" class="px-2.5 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">Push-to-Talk</button>
+          </div>
+
+          <button id="btnPttHold" class="hidden px-3 py-1.5 rounded-md bg-zinc-100 text-zinc-950 text-xs font-semibold select-none">
+            Hold Space
+          </button>
+
+          <button id="btnForceTurn" class="px-3 py-1.5 rounded-md surface hover:bg-white/[0.06] text-xs font-medium text-zinc-200 disabled:opacity-40 transition" disabled>
+            Send Turn
+          </button>
+
+          <button id="btnBargeIn" class="px-3 py-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 text-xs font-medium text-amber-300 disabled:opacity-40 transition" disabled>
+            Interrupt
+          </button>
+
+          <!-- Compact Backup Clip Popover Trigger -->
+          <button id="btnToggleClips" class="px-3 py-1.5 rounded-md surface hover:bg-white/[0.06] text-xs font-medium text-zinc-300 transition">
+            Backup Clip &#9652;
+          </button>
+
+          <!-- Backup Clip Popover -->
+          <div id="clipsPopover" class="hidden absolute bottom-16 right-3 w-80 surface rounded-lg p-3.5 shadow-2xl z-30 space-y-2.5">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-zinc-200">Backup Recordings (16 kHz)</span>
+              <button id="btnCloseClips" class="text-xs text-zinc-500 hover:text-zinc-300">&times;</button>
+            </div>
+            <select id="selectRecording" class="w-full bg-[#09090b] border border-white/[0.1] rounded-md px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none">
+              <option value="">Loading recordings...</option>
+            </select>
+            <div class="flex gap-2">
+              <button id="btnPlayRecording" class="flex-1 py-1.5 px-3 rounded-md bg-zinc-100 hover:bg-white text-zinc-950 text-xs font-semibold transition">
+                Play Clip
+              </button>
+              <label class="py-1.5 px-3 rounded-md surface hover:bg-white/[0.06] text-xs font-medium text-zinc-300 cursor-pointer transition">
+                Upload .wav
+                <input id="inputUploadWav" type="file" accept=".wav,audio/wav" class="hidden" />
+              </label>
+            </div>
+          </div>
+          <audio id="recordingAudioPlayer" class="hidden"></audio>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- RIGHT COLUMN (35% -> 4 cols): Clean Acoustic Telemetry & Audit -->
+    <aside class="lg:col-span-4 flex flex-col gap-3 min-h-0">
+
+      <!-- 1 Hz Arousal & Valence -->
+      <div class="surface rounded-lg p-4 shrink-0">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-xs font-medium text-zinc-400">Arousal &amp; Valence (1 Hz)</span>
+          <span id="tickCounter" class="text-[11px] font-mono text-zinc-500">t = 0s</span>
+        </div>
+        <div class="h-36">
+          <canvas id="avChart"></canvas>
+        </div>
+      </div>
+
+      <!-- 5-Emotion Horizontal Bars -->
+      <div class="surface rounded-lg p-4 shrink-0">
+        <div class="flex items-center justify-between mb-3">
+          <span class="text-xs font-medium text-zinc-400">Acoustic Emotion</span>
+          <span class="text-[11px] font-mono text-zinc-400">
+            Distress <strong id="distressProbText" class="text-rose-400 font-semibold">0.0%</strong>
+          </span>
+        </div>
+        <div id="emotionBars" class="space-y-2.5"></div>
+      </div>
+
+      <!-- SQLite Cross-Call Locks -->
+      <div class="surface rounded-lg p-4 flex-1 min-h-0 flex flex-col">
+        <div class="flex items-center justify-between mb-2.5 shrink-0">
+          <span class="text-xs font-medium text-zinc-400">SQLite Cross-Call Locks</span>
+          <button id="btnResetLocks" class="text-[11px] text-zinc-400 hover:text-rose-300 transition">Reset</button>
+        </div>
+        <div id="auditLocksList" class="flex-1 overflow-y-auto scrollbar-thin space-y-2 text-xs">
+          <div class="text-zinc-500 text-xs">No active account locks.</div>
+        </div>
+      </div>
+
+    </aside>
+
+  </main>
+
+  <!-- Slide-Out Compliance Drawer -->
+  <div id="drawerBackdrop" class="hidden fixed inset-0 bg-black/60 backdrop-blur-xs z-40"></div>
+  <aside id="complianceDrawer" class="hidden fixed top-0 right-0 h-full w-80 sm:w-96 bg-[#111113] border-l border-white/[0.08] p-5 z-50 flex flex-col gap-4 overflow-y-auto">
+    <div class="flex items-center justify-between pb-3 border-b border-white/[0.08]">
+      <h2 class="text-sm font-semibold text-zinc-100">RBI &amp; DPDP Compliance</h2>
+      <button id="btnCloseDrawer" class="text-zinc-400 hover:text-white text-lg leading-none">&times;</button>
+    </div>
+
+    <div id="consentBox" class="p-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 flex items-center justify-between">
+      <div>
+        <div class="text-xs font-semibold text-emerald-300">DPDP Tone-Safety Consent</div>
+        <div id="consentSub" class="text-[11px] text-emerald-400/80">Affect Analysis Active</div>
+      </div>
+      <label class="relative inline-flex items-center cursor-pointer">
+        <input id="toggleConsent" type="checkbox" checked class="sr-only peer" />
+        <div class="w-9 h-5 bg-rose-600 rounded-full peer peer-checked:bg-emerald-500 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-4"></div>
+      </label>
+    </div>
+
+    <div>
+      <label class="block text-[11px] text-zinc-400 mb-1">Borrower Account Token</label>
+      <input id="inputAccountToken" type="text" value="SPK_02" class="w-full bg-[#09090b] border border-white/[0.1] rounded-md px-3 py-2 text-xs text-zinc-100 font-mono" />
+    </div>
+
+    <div>
+      <label class="block text-[11px] text-zinc-400 mb-1">DPD Bucket</label>
+      <select id="selectDpd" class="w-full bg-[#09090b] border border-white/[0.1] rounded-md px-3 py-2 text-xs text-zinc-100">
+        <option value="30">DPD 30</option>
+        <option value="60" selected>DPD 60</option>
+        <option value="85">DPD 85 (NPA Cliff)</option>
+        <option value="105">DPD 105 (Post-NPA)</option>
+      </select>
+    </div>
+
+    <div>
+      <label class="block text-[11px] text-zinc-400 mb-1">Loan Type (RBI Calling Window)</label>
+      <select id="selectLoanType" class="w-full bg-[#09090b] border border-white/[0.1] rounded-md px-3 py-2 text-xs text-zinc-100">
+        <option value="microfinance_loan">microfinance_loan (09:00–18:00 IST)</option>
+        <option value="general_recovery" selected>retail_loan / general_recovery (08:00–19:00 IST)</option>
+      </select>
+    </div>
+
+    <div>
+      <div class="flex justify-between text-[11px] text-zinc-400 mb-1">
+        <span>IST Hour</span>
+        <span id="labelIstHour" class="font-mono text-zinc-200">11.5</span>
+      </div>
+      <input id="sliderIstHour" type="range" min="0" max="23.5" step="0.5" value="11.5" class="w-full accent-zinc-200" />
+    </div>
+
+    <div>
+      <div class="flex justify-between text-[11px] text-zinc-400 mb-1">
+        <span>Silence Endpoint</span>
+        <span id="labelSilenceMs" class="font-mono text-zinc-200">750 ms</span>
+      </div>
+      <input id="sliderSilenceMs" type="range" min="500" max="1200" step="50" value="750" class="w-full accent-zinc-200" />
+    </div>
+
+    <label class="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer pt-1">
+      <input id="checkRestructuring" type="checkbox" checked class="rounded bg-[#09090b] border-white/[0.2] accent-emerald-500" />
+      Restructuring Eligible (Policy Approved)
+    </label>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
