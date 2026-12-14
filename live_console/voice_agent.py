@@ -67,10 +67,35 @@ class _BilingualForbiddenPattern:
 _FORBIDDEN_DISTRESS_RE = _BilingualForbiddenPattern()
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_URDU_ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+_INDIC_WHISPER_LANGS = frozenset(
+    {
+        "hindi",
+        "hi",
+        "urdu",
+        "ur",
+        "marathi",
+        "mr",
+        "nepali",
+        "ne",
+        "punjabi",
+        "pa",
+        "gujarati",
+        "gu",
+        "bengali",
+        "bn",
+        "sindhi",
+        "sd",
+        "sanskrit",
+        "sa",
+    }
+)
 _HINGLISH_RE = re.compile(
-    r"\b(nahi|nahin|kya|mera|meri|mere|paise|paisa|bhai|kar|karo|karna|"
-    r"haan|han|bahut|samajh|madad|kist|kisht|pareshan|mushkil|dikkat|"
-    r"thoda|abhi|kal|aaj|ruko|bolo|suno|kuch|kyu|kyun|kaise|mujhe|humko)\b",
+    r"\b(nahi|nahin|kya|hai|hain|hoon|hun|mera|meri|mere|tera|aap|tum|hum|main|mujhe|humko|"
+    r"paise|paisa|bhai|yaar|ji|haan|han|theek|thik|achha|acha|bolo|bol|suno|ruko|"
+    r"abhi|kal|aaj|kyun|kyu|kaise|kitna|kab|kahan|samajh|madad|kist|kisht|pareshan|"
+    r"dikkat|mushkil|batao|karo|karna|chahiye|hoga|gaya|gayi|rahe|raha|rahi|matlab|"
+    r"waqt|samay|kuch|thoda|bahut|krpya|kripya|dhanyavad|namaste)\b",
     re.IGNORECASE,
 )
 
@@ -80,13 +105,16 @@ def detect_transcript_language(
     whisper_lang: str | None = None,
     fallback_lang: str = "en",
 ) -> str:
-    """Return 'hi' for Hindi/Hinglish or 'en' for English."""
+    """Constrained 2-language HI/EN detector: returns 'hi' for Hindi/Hinglish or 'en' for English."""
     text = (transcript or "").strip()
-    if _DEVANAGARI_RE.search(text):
+    if _DEVANAGARI_RE.search(text) or _URDU_ARABIC_RE.search(text):
         return "hi"
     if whisper_lang:
         wl = whisper_lang.strip().lower()
-        if wl in ("hindi", "hi", "urdu", "ur"):
+        if wl in _INDIC_WHISPER_LANGS:
+            return "hi"
+        if wl not in ("english", "en") and text:
+            # Non-English audio misclassified among other Whisper languages (e.g. Spanish/Welsh on short Hindi)
             return "hi"
     if text and _HINGLISH_RE.search(text):
         return "hi"
@@ -359,22 +387,57 @@ def _build_emotion_system_prompt(
         + lang_rule
         + "Plain text only, no bullets. "
         f"Detected borrower emotion: {emotion}. SafetyGate rule: {rule_id}. "
-        f"DPD bucket: {dpd}, restructuring_eligible: {eligible}. "
+        f"Days past due (DPD): {dpd} days (not an amount), restructuring_eligible: {eligible}. "
         f"Tone & strategy: {style}"
     )
 
 
+_STT_BILINGUAL_PROMPT = "नमस्ते, हाँ, नहीं, पैसे, किस्त। Hello, yes, no, payment, schedule."
+_STT_DEVANAGARI_PROMPT = "यह हिंदी बातचीत है। कृपया केवल देवनागरी लिपि में लिखें: नमस्ते, हाँ, नहीं, पैसे, किस्त, मदद।"
+
+
 def _groq_stt_sync(wav_bytes: bytes, api_key: str) -> tuple[str, str | None]:
+    """Two-language HI/EN condition STT: auto-detect, and force Devanagari re-pass on non-English/Urdu/Hinglish."""
     resp = requests.post(
         "https://api.groq.com/openai/v1/audio/transcriptions",
         headers={"Authorization": f"Bearer {api_key}"},
         files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
-        data={"model": "whisper-large-v3-turbo", "response_format": "verbose_json"},
+        data={
+            "model": "whisper-large-v3-turbo",
+            "response_format": "verbose_json",
+            "prompt": _STT_BILINGUAL_PROMPT,
+        },
         timeout=4.0,
     )
     resp.raise_for_status()
     payload = resp.json()
-    return str(payload.get("text", "")).strip(), payload.get("language")
+    text = str(payload.get("text", "")).strip()
+    w_lang = payload.get("language")
+    detected = detect_transcript_language(text, w_lang, fallback_lang="en")
+
+    # If audio was detected as Hindi (or misclassified non-English / Urdu script / Hinglish),
+    # ensure the displayed transcript is clean Devanagari Hindi when Devanagari is missing.
+    if detected == "hi" and not _DEVANAGARI_RE.search(text):
+        try:
+            hi_resp = requests.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
+                data={
+                    "model": "whisper-large-v3-turbo",
+                    "language": "hi",
+                    "response_format": "verbose_json",
+                    "prompt": _STT_DEVANAGARI_PROMPT,
+                },
+                timeout=4.0,
+            )
+            if hi_resp.ok:
+                hi_text = str(hi_resp.json().get("text", "")).strip()
+                if hi_text and _DEVANAGARI_RE.search(hi_text):
+                    return hi_text, "hindi"
+        except Exception:
+            pass
+    return text, w_lang
 
 
 def _groq_llm_sync(
@@ -382,19 +445,26 @@ def _groq_llm_sync(
     transcript: str,
     history: list[dict[str, str]],
     api_key: str,
+    lang: str = "en",
 ) -> str:
     messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
     for item in history[-4:]:
         role = item.get("role")
         content = (item.get("content") or "").strip()
-        if role in ("user", "assistant") and content:
-            messages.append({"role": role, "content": content})
+        if not content or role not in ("user", "assistant"):
+            continue
+        # Prevent prior English assistant turns from anchoring the LLM into English on Hindi turns
+        if lang == "hi" and role == "assistant" and not _DEVANAGARI_RE.search(content):
+            continue
+        messages.append({"role": role, "content": content})
     user_text = transcript.strip() or "(Borrower is on the line; respond naturally to the current state.)"
+    if lang == "hi":
+        user_text = f"{user_text}\n[केवल देवनागरी हिंदी में 1-2 संक्षिप्त वाक्यों में उत्तर दें।]"
     messages.append({"role": "user", "content": user_text})
     candidates = [
-        ("qwen/qwen3.8-27b", {"reasoning_effort": "none", "max_tokens": 70}),
-        ("openai/gpt-oss-20b", {"reasoning_effort": "low", "max_tokens": 90}),
-        ("llama-3.3-70b-versatile", {"max_tokens": 70}),
+        ("openai/gpt-oss-20b", {"reasoning_effort": "low", "max_tokens": 160}),
+        ("qwen/qwen3.8-27b", {"reasoning_effort": "none", "max_tokens": 120}),
+        ("llama-3.3-70b-versatile", {"max_tokens": 120}),
     ]
     for model, extra in candidates:
         resp = requests.post(
@@ -414,9 +484,13 @@ def _groq_llm_sync(
             print(f"[voice_agent] Groq LLM HTTP {resp.status_code}: {resp.text}", file=sys.stderr, flush=True)
         resp.raise_for_status()
         content = str(resp.json()["choices"][0]["message"].get("content") or "").strip()
-        if content:
-            return content
-    raise RuntimeError("No Groq chat model available")
+        if not content:
+            continue
+        # Reject English leak on Hindi turns so next candidate or deterministic Hindi fallback handles it
+        if lang == "hi" and not _DEVANAGARI_RE.search(content):
+            continue
+        return content
+    raise RuntimeError("No Groq chat model produced a valid language-matched reply")
 
 
 def _gemini_multimodal_sync(
@@ -596,7 +670,7 @@ async def generate_voice_turn(
             if provider_cfg == "groq":
                 key = os.environ["GROQ_API_KEY"].strip()
                 t_llm0 = time.perf_counter()
-                reply_text = await asyncio.to_thread(_groq_llm_sync, sys_prompt, transcript, hist, key)
+                reply_text = await asyncio.to_thread(_groq_llm_sync, sys_prompt, transcript, hist, key, active_lang)
                 llm_ms = (time.perf_counter() - t_llm0) * 1000.0
                 used_provider = "groq"
             elif provider_cfg == "gemini":
@@ -635,6 +709,11 @@ async def generate_voice_turn(
     reply_text, safety_postcheck_triggered = enforce_distress_guardrail(
         reply_text, gate_state, compliance_ctx, hist, lang=active_lang
     )
+    # Final language-script invariant: Hindi turns MUST display Devanagari; English turns MUST NOT leak Devanagari
+    if active_lang == "hi" and not _DEVANAGARI_RE.search(reply_text):
+        reply_text = _deterministic_reply(transcript, gate_state, compliance_ctx, hist, lang="hi")
+    elif active_lang == "en" and _DEVANAGARI_RE.search(reply_text):
+        reply_text = _deterministic_reply(transcript, gate_state, compliance_ctx, hist, lang="en")
 
     audio_b64: str | None = None
     audio_mime: str | None = None

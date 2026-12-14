@@ -578,9 +578,35 @@
   }
 
   async function startMicrophone() {
-    micStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
-    });
+    if (!window.isSecureContext) {
+      setLiveState("Use 127.0.0.1 or localhost for Mic", "bg-rose-500");
+      throw new Error("Microphone requires Secure Context (open http://127.0.0.1:8000 or http://localhost:8000, not 0.0.0.0 or LAN IP)");
+    }
+    const selEl = $("selectMicDevice");
+    const savedId = localStorage.getItem("eqlizer_mic_device_id") || "";
+    const chosenId = (selEl && selEl.value) ? selEl.value : savedId;
+    const audioConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: false,
+    };
+    if (chosenId) {
+      audioConstraints.deviceId = { exact: chosenId };
+    }
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    } catch (err) {
+      if (chosenId) {
+        // Fallback to default device if saved deviceId is no longer connected
+        localStorage.removeItem("eqlizer_mic_device_id");
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+        });
+      } else {
+        throw err;
+      }
+    }
+    await refreshMicDevices();
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     if (audioCtx.state !== "running") {
       await audioCtx.resume();
@@ -590,6 +616,7 @@
     analyserNode.fftSize = 512;
     source.connect(analyserNode);
 
+    let usedWorklet = false;
     if (audioCtx.audioWorklet) {
       const workletCode = `
         class MicForwarder extends AudioWorkletProcessor {
@@ -602,12 +629,20 @@
         registerProcessor("mic-forwarder", MicForwarder);
       `;
       const blobUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
-      await audioCtx.audioWorklet.addModule(blobUrl);
-      workletNode = new AudioWorkletNode(audioCtx, "mic-forwarder");
-      workletNode.port.onmessage = (ev) => handleMicSamples(ev.data, audioCtx.sampleRate);
-      source.connect(workletNode);
-      workletNode.connect(audioCtx.destination);
-    } else {
+      try {
+        await audioCtx.audioWorklet.addModule(blobUrl);
+        workletNode = new AudioWorkletNode(audioCtx, "mic-forwarder");
+        workletNode.port.onmessage = (ev) => handleMicSamples(ev.data, audioCtx.sampleRate);
+        source.connect(workletNode);
+        workletNode.connect(audioCtx.destination);
+        usedWorklet = true;
+      } catch (wErr) {
+        console.warn("[MIC] AudioWorklet fallback to ScriptProcessor:", wErr);
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+    }
+    if (!usedWorklet) {
       scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
       scriptNode.onaudioprocess = (ev) => {
         handleMicSamples(ev.inputBuffer.getChannelData(0), audioCtx.sampleRate);
@@ -772,6 +807,28 @@
   }
 
   // REST helpers
+  async function refreshMicDevices() {
+    const sel = $("selectMicDevice");
+    if (!sel || !navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const mics = devs.filter((d) => d.kind === "audioinput");
+      const activeTrack = micStream?.getAudioTracks?.()[0];
+      const activeId = activeTrack?.getSettings?.().deviceId || localStorage.getItem("eqlizer_mic_device_id") || "";
+      let html = `<option value="">Default Mic</option>`;
+      mics.forEach((m, idx) => {
+        const label = m.label || `Microphone ${idx + 1}`;
+        html += `<option value="${escapeHtml(m.deviceId)}">${escapeHtml(label)}</option>`;
+      });
+      sel.innerHTML = html;
+      if (activeId && mics.some((m) => m.deviceId === activeId)) {
+        sel.value = activeId;
+      }
+    } catch (e) {
+      console.warn("[MIC] enumerateDevices failed:", e);
+    }
+  }
+
   async function loadHealth() {
     const res = await fetch("/api/health");
     if (!res.ok) return;
@@ -1135,9 +1192,30 @@
     if (avChart) avChart.resize();
   });
 
+  const micSel = $("selectMicDevice");
+  if (micSel) {
+    micSel.onchange = async () => {
+      const id = micSel.value || "";
+      if (id) localStorage.setItem("eqlizer_mic_device_id", id);
+      else localStorage.removeItem("eqlizer_mic_device_id");
+      if (callActive) {
+        stopMicrophone();
+        try {
+          await startMicrophone();
+          restoreMicTrack();
+          const micTrack = micStream?.getAudioTracks?.()[0];
+          console.log("[MIC] switched", { state: audioCtx?.state, enabled: micTrack?.enabled, label: micTrack?.label });
+        } catch (err) {
+          console.warn("[MIC] switch failed:", err.message);
+        }
+      }
+    };
+  }
+
   // Init
   initEmotionBars();
   loadHealth();
   loadRecordings();
   refreshAuditLog();
+  refreshMicDevices();
 })();

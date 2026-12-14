@@ -123,10 +123,13 @@
 
         <!-- Bottom Call Control Dock -->
         <div class="p-3 border-t border-white/[0.06] bg-[#0c0c0e] rounded-b-lg flex flex-wrap items-center gap-2.5 shrink-0 relative">
-          <!-- Waveform + Mic Badge -->
-          <div class="flex items-center gap-2 flex-1 min-w-[180px] bg-[#09090b] border border-white/[0.07] rounded-md px-2.5 py-1.5">
+          <!-- Waveform + Mic Badge + Device Selector -->
+          <div class="flex items-center gap-2 flex-1 min-w-[200px] bg-[#09090b] border border-white/[0.07] rounded-md px-2.5 py-1.5">
             <span id="micBadge" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 shrink-0">IDLE</span>
-            <canvas id="micWaveform" width="220" height="28" class="w-full h-7"></canvas>
+            <canvas id="micWaveform" width="180" height="28" class="w-full h-7"></canvas>
+            <select id="selectMicDevice" title="Select Physical Microphone" class="max-w-[130px] bg-[#111113] border border-white/[0.08] rounded px-1.5 py-0.5 text-[10px] text-zinc-300 focus:outline-none truncate shrink-0">
+              <option value="">Default Mic</option>
+            </select>
           </div>
 
           <!-- Hands-Free / PTT Toggle -->

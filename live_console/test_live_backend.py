@@ -452,6 +452,8 @@ def test_post_latch_telemetry_and_no_fake_calm() -> None:
 def test_bilingual_hindi_detection_and_distress_guardrail() -> None:
     """Verify automatic HI/EN language detection and bilingual distress guardrail."""
     assert detect_transcript_language("मेरी नौकरी चली गई है, बहुत परेशान हूँ") == "hi"
+    assert detect_transcript_language("ماتا اور پیتا کا", whisper_lang="urdu") == "hi"
+    assert detect_transcript_language("mata orbitaka", whisper_lang="spanish") == "hi"
     assert detect_transcript_language("bhai paise nahi hain abhi, bahut pareshan hoon") == "hi"
     assert detect_transcript_language("Can I pay next Friday?", whisper_lang="hindi") == "hi"
     assert detect_transcript_language("I can pay my installment on Friday.", whisper_lang="english") == "en"
