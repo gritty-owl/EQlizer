@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EQlizer v7.0 — Dynamic Voice Safety &amp; CRM Staging Cockpit</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand-wrap">
+        <div class="brand-logo" aria-hidden="true">EQ</div>
+        <div>
+          <div class="brand-title-row">
+            <h1>EQlizer <span id="hdr-version" class="ver-pill">v7.0</span></h1>
+            <span class="status-pill pill-firewall">ZERO-ASR AST FIREWALL</span>
+            <span id="hdr-engine-pill" class="status-pill pill-info">Loading Engine...</span>
+            <span id="hdr-policy-pill" class="status-pill pill-mono">eqlizer-crm-policy-v1.0</span>
+          </div>
+          <p class="brand-sub" id="hdr-op-point">
+            Offline CPU Perception &rarr; Fail-Closed SafetyGate v3.3 &rarr; Parameterized CRM Staging &amp; Transactional Outbox
+          </p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="latency-chip" title="End-to-end 1 Hz tick latency including SafetyGate + SQLite WAL">
+          <span class="latency-dot"></span>
+          <span>Tick Latency:</span>
+          <strong id="hdr-latency">0.0 ms</strong>
+        </div>
+        <button id="btn-open-roi" class="btn btn-ghost" type="button">BFSI ROI Lab</button>
+        <button id="btn-theme-toggle" class="btn btn-ghost" type="button" title="Toggle Dark/Light Theme">Light Mode</button>
+      </div>
+    </header>
+
+    <!-- Animated 6-Stage Pipeline Conveyor -->
+    <section class="conveyor-bar" aria-label="Live Pipeline Telemetry Conveyor">
+      <div class="conveyor-stage" data-stage="1" id="conv-1">
+        <span class="stage-num">1</span>
+        <div>
+          <div class="stage-title">8 kHz Audio + VAD</div>
+          <div class="stage-sub" id="conv-1-sub">RingBuffer8k (2.5s)</div>
+        </div>
+      </div>
+      <div class="conveyor-link" id="link-1"><span class="pulse-bead"></span></div>
+
+      <div class="conveyor-stage" data-stage="2" id="conv-2">
+        <span class="stage-num">2</span>
+        <div>
+          <div class="stage-title">v7.0 ONNX + EB</div>
+          <div class="stage-sub" id="conv-2-sub">rho=0.28 | alpha_d=0.65</div>
+        </div>
+      </div>
+      <div class="conveyor-link" id="link-2"><span class="pulse-bead"></span></div>
+
+      <div class="conveyor-stage" data-stage="3" id="conv-3">
+        <span class="stage-num">3</span>
+        <div>
+          <div class="stage-title">SafetyGate v3.3</div>
+          <div class="stage-sub" id="conv-3-sub">tau=0.55 | k=5/7</div>
+        </div>
+      </div>
+      <div class="conveyor-link" id="link-3"><span class="pulse-bead"></span></div>
+
+      <div class="conveyor-stage" data-stage="4" id="conv-4">
+        <span class="stage-num">4</span>
+        <div>
+          <div class="stage-title">crm_policy.py</div>
+          <div class="stage-sub" id="conv-4-sub">DPD Band Resolver</div>
+        </div>
+      </div>
+      <div class="conveyor-link" id="link-4"><span class="pulse-bead"></span></div>
+
+      <div class="conveyor-stage" data-stage="5" id="conv-5">
+        <span class="stage-num">5</span>
+        <div>
+          <div class="stage-title">SQLite WAL v3</div>
+          <div class="stage-sub" id="conv-5-sub">sync=FULL | Outbox</div>
+        </div>
+      </div>
+
+      <div class="firewall-divider" id="firewall-bridge">
+        <span class="fw-badge">AST FIREWALL</span>
+        <span class="fw-packet" id="fw-packet"></span>
+      </div>
+
+      <div class="conveyor-stage" data-stage="6" id="conv-6">
+        <span class="stage-num">6</span>
+        <div>
+          <div class="stage-title">Outbox Relay &rarr; CRM</div>
+          <div class="stage-sub" id="conv-6-sub">Pending: 0</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3-Column Main Cockpit -->
+    <main class="cockpit-grid">
+
+      <!-- LEFT RAIL: Scenario Picker, Live Mic & Compliance Context -->
+      <aside class="rail-left">
+        <div class="panel">
+          <div class="panel-hdr">
+            <h2>1. Call Source &amp; Scenario</h2>
+            <div class="segmented" role="group" aria-label="Source Mode">
+              <button id="mode-btn-scenarios" class="seg-btn active" type="button">Dynamic Scenarios</button>
+              <button id="mode-btn-mic" class="seg-btn" type="button">Live Mic / WAV</button>
+            </div>
+          </div>
+
+          <!-- Dynamic Scenarios Controls -->
+          <div id="panel-scenarios" class="stack-sm">
+            <div id="scenario-list" class="scenario-list"></div>
+
+            <div class="control-row-2">
+              <label class="field">
+                <span>Playback Speed</span>
+                <select id="sel-speed">
+                  <option value="1000" selected>Live 1 Hz (1.0x Real-Time)</option>
+                  <option value="350">Fast Ticker (2.8x)</option>
+                  <option value="0">Instant Replay</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Call Flow Mode</span>
+                <select id="sel-flow">
+                  <option value="full">Full Dynamic Call</option>
+                  <option value="phase">Phase-by-Phase (Confirm &amp; Promote)</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Telephony Codec Channel</span>
+              <select id="sel-codec">
+                <option value="G.711 A-law 8 kHz">G.711 A-law 8 kHz (Indian PSTN)</option>
+                <option value="Clean 8 kHz PCM">Clean 8 kHz PCM</option>
+                <option value="AMR-NB 4.75k + 10 dB Babble">AMR-NB 4.75k + 10 dB Babble</option>
+              </select>
+            </label>
+
+            <label class="check-row">
+              <input id="chk-force-cached" type="checkbox" />
+              <span>Use Zero-CPU Cached Profile Trace (Stage Backup)</span>
+            </label>
+
+            <div class="btn-row">
+              <button id="btn-play-scenario" class="btn btn-primary grow" type="button">Start Dynamic Call</button>
+              <button id="btn-pause-scenario" class="btn btn-secondary" type="button" disabled>Pause</button>
+            </div>
+            <div id="audio-prov-note" class="tiny-note"></div>
+          </div>
+
+          <!-- Live Mic / WAV Stream Controls -->
+          <div id="panel-mic" class="stack-sm hidden">
+            <p class="tiny-note">
+              Stream real 1-second 8 kHz microphone turns or upload a WAV clip directly into a stateful <code>StreamingSession</code> (zero disk writes).
+            </p>
+            <div class="btn-row">
+              <button id="btn-mic-start" class="btn btn-primary grow" type="button">Start Live 1 Hz Mic Call</button>
+              <button id="btn-mic-stop" class="btn btn-danger" type="button" disabled>Stop Mic</button>
+            </div>
+            <label class="field">
+              <span>Or Upload / Append WAV Turn (RAM-Only)</span>
+              <input id="inp-wav-file" type="file" accept=".wav,audio/wav" />
+            </label>
+            <button id="btn-append-wav" class="btn btn-secondary w-full" type="button" disabled>Stream / Append WAV Turn</button>
+
+            <details class="teleprompter" open>
+              <summary>Bilingual Hinglish Live Acting Teleprompter</summary>
+              <div class="tp-item">
+                <strong>Turn 1 (Calm 6–8s):</strong>
+                <span>"Haan, main hi bol raha hoon. Main shukravaar shaam tak bank khaate mein EMI jama kar dunga."</span>
+              </div>
+              <div class="tp-item">
+                <strong>Turn 2A (Angry — Watch 0% False Freeze!):</strong>
+                <span>"Aapne office time mein aaj chaar baar call kiya aur galat late fee laga diya! Manager se baat karao!"</span>
+              </div>
+              <div class="tp-item">
+                <strong>Turn 2B (Trembling Distress — Watch Latch!):</strong>
+                <span>"Please meri baat suniye... Papa ICU mein hain, haath kaamp rahe hain, mujhe aaj raat paise nahi mil rahe..."</span>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <!-- Call & Regulatory Context -->
+        <div class="panel">
+          <div class="panel-hdr">
+            <h2>2. Call &amp; NBFC Context</h2>
+            <span id="ctx-lock-badge" class="status-pill pill-ok">ACCOUNT OPEN</span>
+          </div>
+
+          <div id="active-lock-banner" class="lock-banner hidden">
+            <div id="active-lock-text"></div>
+            <button id="btn-sup-resolve" class="btn btn-warning btn-sm" type="button">Supervisor Resolve Lock</button>
+          </div>
+
+          <div class="control-row-2">
+            <label class="field">
+              <span>Borrower Token</span>
+              <select id="ctx-token">
+                <option value="SPK_01">SPK_01</option>
+                <option value="SPK_02">SPK_02</option>
+                <option value="SPK_03">SPK_03</option>
+                <option value="BOR_DEMO_90">BOR_DEMO_90</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Loan Type (RBI)</span>
+              <select id="ctx-loan">
+                <option value="general_recovery">general_recovery (08-19)</option>
+                <option value="microfinance_loan">microfinance_loan (09-18)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="field">
+            <div class="field-top">
+              <span>Current IST Hour</span>
+              <strong id="ctx-hour-val" class="mono">11.5 IST</strong>
+            </div>
+            <input id="ctx-hour" type="range" min="0" max="23.5" step="0.5" value="11.5" />
+          </div>
+
+          <div class="field">
+            <div class="field-top">
+              <span>Exact DPD Days</span>
+              <strong id="ctx-dpd-val" class="mono">45 DPD</strong>
+            </div>
+            <div class="dpd-pills">
+              <button class="dpd-btn" data-dpd="30" type="button">30</button>
+              <button class="dpd-btn active" data-dpd="45" type="button">45</button>
+              <button class="dpd-btn" data-dpd="85" type="button">85</button>
+              <button class="dpd-btn" data-dpd="89" type="button">89</button>
+              <button class="dpd-btn" data-dpd="90" type="button">90</button>
+              <button class="dpd-btn" data-dpd="105" type="button">105</button>
+            </div>
+          </div>
+
+          <div class="check-grid">
+            <label class="check-row"><input id="ctx-eligible" type="checkbox" checked /><span>Hardship Eligible</span></label>
+            <label class="check-row"><input id="ctx-consent" type="checkbox" checked /><span>Tone-Safety Consent</span></label>
+          </div>
+
+          <details class="policy-overrides">
+            <summary>NBFC Policy Overrides (CrmPolicyConfig)</summary>
+            <div class="control-row-2">
+              <label class="field">
+                <span>NPA Cliff DPD</span>
+                <input id="cfg-cliff" type="number" min="1" max="88" value="80" />
+              </label>
+              <label class="field">
+                <span>Cool-Off Days</span>
+                <input id="cfg-cooloff" type="number" min="1" max="30" value="7" />
+              </label>
+            </div>
+            <label class="check-row">
+              <input id="cfg-retain-hold" type="checkbox" />
+              <span>Retain Non-Lock Confirmed Legal Hold</span>
+            </label>
+          </details>
+        </div>
+      </aside>
+
+      <!-- CENTER STAGE: Hero Guidance Card, Bilingual Storyboard, Canvases & Gauges -->
+      <section class="stage-center">
+        <!-- Hero Ambient Aura Card -->
+        <div id="hero-card" class="hero-card aura-idle">
+          <div class="hero-sonar" aria-hidden="true"></div>
+          <div class="hero-top">
+            <div class="hero-meta">
+              <span id="hero-state-chip" class="state-chip">READY</span>
+              <span id="hero-call-id" class="mono tiny-note">No active call</span>
+            </div>
+            <div class="hero-controls">
+              <button id="btn-withdraw-consent" class="btn btn-danger btn-sm" type="button" disabled>
+                Withdraw Consent (DPDP §6(4))
+              </button>
+            </div>
+          </div>
+
+          <div id="promo-flash-banner" class="promo-banner hidden">
+            <strong>2-AXIS DISTRESS PROMOTION TRIGGERED!</strong>
+            <span id="promo-flash-text"></span>
+          </div>
+
+          <div class="hero-main">
+            <div>
+              <div id="hero-action" class="hero-action">Select a Dynamic Scenario &amp; Press Start</div>
+              <div id="hero-reasons" class="reason-pills"></div>
+              <div id="hero-cue" class="hero-cue">Ready for 1 Hz live voice-only paralinguistic safety monitoring (Zero ASR).</div>
+            </div>
+            <div class="hero-kpis">
+              <div class="kpi-box">
+                <span>Elapsed</span>
+                <strong id="kpi-tsec" class="mono">0s</strong>
+              </div>
+              <div class="kpi-box">
+                <span>p_distress / tau</span>
+                <strong id="kpi-pdis" class="mono">0.00 / 0.55</strong>
+              </div>
+              <div class="kpi-box">
+                <span>SNR Floor</span>
+                <strong id="kpi-snr" class="mono">-- dB</strong>
+              </div>
+              <div class="kpi-box">
+                <span>Borrower Lock</span>
+                <strong id="kpi-lock" class="mono">OPEN</strong>
+              </div>
+            </div>
+          </div>
+
+          <!-- RAM Flush Animation Bar -->
+          <div id="ram-flush-banner" class="ram-flush-banner hidden">
+            <div class="ram-sweep-bar"></div>
+            <span id="ram-flush-text">DPDP §6(4) RAM Flush Complete</span>
+          </div>
+        </div>
+
+        <!-- Dynamic Bilingual Storyboard & Live Caption -->
+        <div class="panel" id="storyboard-panel">
+          <div class="panel-hdr">
+            <h2>Live Bilingual Call Storyboard</h2>
+            <div class="btn-row">
+              <span id="scrub-badge" class="status-pill pill-warn hidden">Inspecting History</span>
+              <button id="btn-return-live" class="btn btn-ghost btn-sm hidden" type="button">Return to Live</button>
+              <button id="btn-next-phase" class="btn btn-primary btn-sm pulse-cta hidden" type="button">Stream Next Phase &rarr;</button>
+            </div>
+          </div>
+
+          <div id="phase-strip" class="phase-strip"></div>
+
+          <div class="caption-box" id="live-caption-box">
+            <div class="caption-role">
+              <span id="cap-role-badge" class="status-pill pill-info">Phase Preview</span>
+              <span id="cap-vocal-cue" class="tiny-note">Click Start Dynamic Call to animate live 1 Hz speech &amp; safety transitions.</span>
+            </div>
+            <div id="cap-en" class="cap-en"></div>
+            <div id="cap-hi" class="cap-hi"></div>
+            <div id="cap-expected" class="cap-expected"></div>
+          </div>
+
+          <audio id="scenario-audio" class="hidden" preload="auto"></audio>
+        </div>
+
+        <!-- Dual Canvas Deck -->
+        <div class="panel canvas-panel">
+          <div class="panel-hdr">
+            <h2>Acoustic Waveform &amp; 1 Hz Affect Oscilloscope</h2>
+            <span class="tiny-note">Click oscilloscope timeline to scrub any second</span>
+          </div>
+          <div class="canvas-stack">
+            <div class="canvas-wrap">
+              <div class="canvas-label">60 fps Telephony Audio Envelope (8 kHz PCM)</div>
+              <canvas id="waveform-canvas" width="840" height="88"></canvas>
+            </div>
+            <div class="canvas-wrap">
+              <div class="canvas-label">1 Hz Affect Trace: p_distress (tau=0.55) · p_angry (0.45) · Arousal · Valence</div>
+              <canvas id="oscilloscope-canvas" width="840" height="210"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Safety Gauges + 5-Class Equalizer -->
+        <div class="gauges-row">
+          <div class="panel gauge-card">
+            <div class="gauge-title">Distress Persistence (k=5 / n=7)</div>
+            <div id="led-strip" class="led-strip"></div>
+            <div id="led-caption" class="tiny-note">0 / 5 hits inside 7s window</div>
+          </div>
+
+          <div class="panel gauge-card deesc-card">
+            <div class="gauge-title">De-Escalation Heat Ring (M=25)</div>
+            <div class="ring-wrap">
+              <svg viewBox="0 0 80 80" class="deesc-svg">
+                <circle cx="40" cy="40" r="32" class="ring-bg" />
+                <circle cx="40" cy="40" r="32" id="deesc-ring-arc" class="ring-fg" stroke-dasharray="201.06" stroke-dashoffset="201.06" />
+              </svg>
+              <div class="ring-center mono" id="deesc-ring-val">0/25</div>
+            </div>
+            <div id="deesc-caption" class="tiny-note">0% false freeze on anger</div>
+          </div>
+
+          <div class="panel gauge-card eq-card">
+            <div class="gauge-title">5-Class Live Probability Equalizer</div>
+            <div id="prob-bars" class="prob-bars"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT RAIL: CRM Staging, Outbox Relay & SQLite/DPDP Governance -->
+      <aside class="rail-right">
+        <!-- CRM Staging & Handoff Card -->
+        <div class="panel" id="crm-card">
+          <div class="panel-hdr">
+            <h2>3. DPD-Aware CRM Staging</h2>
+            <span id="crm-tier-badge" class="status-pill pill-mono">NONE</span>
+          </div>
+
+          <div id="crm-empty" class="empty-state">
+            No CRM handoff or hardship action staged yet. Stream a call to see real-time policy resolution.
+          </div>
+
+          <div id="crm-details" class="stack-sm hidden">
+            <div class="kv-grid">
+              <div><span>Stage Code</span><strong id="crm-code" class="mono"></strong></div>
+              <div><span>Endpoint</span><strong id="crm-endpoint" class="mono"></strong></div>
+              <div><span>DPD / Policy</span><strong id="crm-dpd-pol" class="mono"></strong></div>
+              <div><span>Lock Upgrade</span><strong id="crm-lock-upgrade" class="mono"></strong></div>
+            </div>
+            <div class="opener-box">
+              <span>Suggested Empathic Opener:</span>
+              <p id="crm-opener"></p>
+            </div>
+
+            <div class="btn-row">
+              <button id="btn-confirm-crm" class="btn btn-success grow" type="button">1-Click Confirm CRM Action</button>
+              <button id="btn-dispute-latch" class="btn btn-warning" type="button" disabled>Dismiss False Latch</button>
+            </div>
+
+            <details class="drift-tester">
+              <summary>Live Safety Tests: Drift Guard</summary>
+              <div class="btn-row">
+                <button id="btn-test-drift" class="btn btn-ghost btn-sm w-full" type="button">
+                  Simulate Stale DPD Drift Confirm (DPD + 20)
+                </button>
+              </div>
+            </details>
+
+            <div id="crm-confirm-toast" class="toast hidden"></div>
+          </div>
+        </div>
+
+        <!-- Transactional Outbox Relay Card -->
+        <div class="panel">
+          <div class="panel-hdr">
+            <h2>4. Transactional Outbox Relay</h2>
+            <span id="outbox-pending-pill" class="status-pill pill-info">0 PENDING</span>
+          </div>
+
+          <div class="control-row-2">
+            <label class="field">
+              <span>Webhook Mode</span>
+              <select id="sel-relay-mode">
+                <option value="ok">200 OK (Healthy CRM)</option>
+                <option value="retry_503">503 Transient (Backoff)</option>
+                <option value="perm_422">422 Permanent (DLQ)</option>
+              </select>
+            </label>
+            <div class="field">
+              <span>Circuit Breaker</span>
+              <div id="cb-state-pill" class="cb-pill">CLOSED</div>
+            </div>
+          </div>
+
+          <button id="btn-dispatch-outbox" class="btn btn-primary w-full" type="button">
+            Dispatch Pending Outbox Across Firewall
+          </button>
+
+          <div id="relay-toast" class="toast hidden"></div>
+          <pre id="relay-headers-pre" class="headers-pre hidden"></pre>
+        </div>
+
+        <!-- SQLite WAL & DPDP Governance Tabs -->
+        <div class="panel">
+          <div class="panel-hdr">
+            <h2>5. SQLite WAL &amp; DPDP (§8(7))</h2>
+          </div>
+          <div class="mini-tabs" role="tablist">
+            <button class="mini-tab active" data-mtab="events" type="button">CRM Outbox</button>
+            <button class="mini-tab" data-mtab="holds" type="button">Legal Holds &amp; /erase</button>
+            <button class="mini-tab" data-mtab="logs" type="button">Audit Logs</button>
+            <button class="mini-tab" data-mtab="disputes" type="button">Disputes</button>
+          </div>
+
+          <div id="mtab-events" class="mtab-pane"></div>
+          <div id="mtab-holds" class="mtab-pane hidden">
+            <div id="holds-list" class="stack-xs"></div>
+            <div class="dpdp-erase-bar">
+              <label class="field">
+                <span>Target Call ID for DPO / DPDP /erase</span>
+                <select id="sel-erase-call"></select>
+              </label>
+              <div class="btn-row">
+                <button id="btn-dpo-release" class="btn btn-warning btn-sm grow" type="button">DPO: Release Hold</button>
+                <button id="btn-dpdp-erase" class="btn btn-danger btn-sm grow" type="button">Run DPDP /erase</button>
+              </div>
+              <div id="dpdp-toast" class="toast hidden"></div>
+            </div>
+          </div>
+          <div id="mtab-logs" class="mtab-pane hidden"></div>
+          <div id="mtab-disputes" class="mtab-pane hidden"></div>
+        </div>
+      </aside>
+
+    </main>
+  </div>
+
+  <!-- BFSI ROI Lab Modal -->
+  <div id="roi-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="roi-title">
+    <div class="modal-card">
+      <div class="panel-hdr">
+        <h2 id="roi-title">10,000-Call BFSI Unit Economics &amp; Slippage Lab (1.5% Prevalence)</h2>
+        <button id="btn-close-roi" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+      <div class="roi-presets">
+        <button class="btn btn-secondary btn-sm roi-preset" data-rec="0.52" data-far="0.03" data-slip="0" type="button">Meta EARS 50-60s (52% / 3% FAR)</button>
+        <button class="btn btn-secondary btn-sm roi-preset" data-rec="0.38" data-far="0.02" data-slip="0" type="button">Call-Sim n=100 (38% / 2% FAR)</button>
+        <button class="btn btn-secondary btn-sm roi-preset" data-rec="0.30" data-far="0.00" data-slip="500" type="button">Call-Sim n=30 (30% / 0% FAR @ ₹500 slip)</button>
+        <button class="btn btn-secondary btn-sm roi-preset" data-rec="0.80" data-far="0.08" data-slip="0" type="button">Target Production (80% / 8% FAR)</button>
+      </div>
+      <div class="roi-sliders">
+        <label class="field"><span>r_prevent: <strong id="roi-rprev-v">0.10</strong></span><input id="roi-rprev" type="range" min="0.01" max="0.25" step="0.01" value="0.10" /></label>
+        <label class="field"><span>Call Recall: <strong id="roi-rec-v">0.52</strong></span><input id="roi-rec" type="range" min="0.05" max="0.95" step="0.01" value="0.52" /></label>
+        <label class="field"><span>Call FAR: <strong id="roi-far-v">0.03</strong></span><input id="roi-far" type="range" min="0.00" max="0.30" step="0.01" value="0.03" /></label>
+        <label class="field"><span>Auto-Freeze Slippage (₹): <strong id="roi-slip-v">0</strong></span><input id="roi-slip" type="range" min="0" max="500" step="50" value="0" /></label>
+      </div>
+      <div class="roi-kpis" id="roi-kpis"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

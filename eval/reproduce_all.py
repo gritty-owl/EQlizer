@@ -13,6 +13,8 @@ from pathlib import Path
 import numpy as np
 
 from eval.call_sim import simulate_calls_and_eval
+from eval.call_sim_v2 import run_call_sim_v2
+from eval.eval_dual_branch import evaluate_dual_branch_results
 from eval.fairness import run_fairness_audit
 from eval.invariance import run_invariance_suite
 from eval.metrics import compute_bfsi_roi_economics
@@ -29,6 +31,10 @@ def generate_results_summary_table(root: Path) -> Path:
     fair = json.loads((eval_dir / "fairness_results.json").read_text(encoding="utf-8"))
     swp_p = eval_dir / "operating_point_sweep.json"
     swp = json.loads(swp_p.read_text(encoding="utf-8")) if swp_p.exists() else {}
+    cs100_p = eval_dir / "call_sim_results_100.json"
+    cs100 = json.loads(cs100_p.read_text(encoding="utf-8")) if cs100_p.exists() else {}
+    cs_v2_p = eval_dir / "call_sim_v2_results.json"
+    cs_v2 = json.loads(cs_v2_p.read_text(encoding="utf-8")) if cs_v2_p.exists() else {}
     s1_p = eval_dir / "stage1_calibration_results.json"
     s1 = json.loads(s1_p.read_text(encoding="utf-8")) if s1_p.exists() else {}
     hr_p = eval_dir / "indian_human_rater_report.json"
@@ -114,7 +120,7 @@ def generate_results_summary_table(root: Path) -> Path:
                 f"; paired 18-spk bootstrap: Log-PoE vs LogReg `Δ={v52_vs_lr['point_diff']:+.4f}` (`p={v52_vs_lr['two_sided_p']:.3f}`, tie), "
                 f"GBDT vs DB-NN `Δ={v52_vs_base['point_diff']:+.4f}` (`p={v52_vs_base['two_sided_p']:.3f}`)"
             )
-    n100_ci = (swp.get("held_out_test_result", {}).get("held_out_test_n100_tight_ci") or {})
+    n100_ci = cs100 if cs100 else (swp.get("held_out_test_result", {}).get("held_out_test_n100_tight_ci") or {})
     n100_note = (
         f"; `n=100` tight CI: `{n100_ci['call_level_distress_recall']:.1%}` recall @ "
         f"`{n100_ci['call_level_false_handoff_rate']:.1%}` full / "
@@ -122,6 +128,38 @@ def generate_results_summary_table(root: Path) -> Path:
         if n100_ci
         else ""
     )
+    v2_note = ""
+    if cs_v2:
+        ears_d = (cs_v2.get("ears_track_b_50_60s") or {}).get("deployed_gate") or {}
+        sim_d = (cs_v2.get("simsamu_track_c_native_8k") or {}).get("frightened_vs_calm_roles") or {}
+        if ears_d:
+            ang_s = f", anger FAR `{ears_d['anger_negative_far']:.1%}`" if ears_d.get("anger_negative_far") is not None else ""
+            by_role = (cs_v2.get("simsamu_track_c_native_8k") or {}).get("by_role") or {}
+            ca_roles = [by_role[r] for r in ("Cooperative", "Procedural", "Impassive", "Angry") if r in by_role]
+            calm_roles = [by_role[r] for r in ("Cooperative", "Procedural", "Impassive") if r in by_role]
+            if ca_roles:
+                rdis_far = sum(float(x["latched_distress_rate"]) * int(x["n_calls"]) for x in ca_roles) / max(
+                    sum(int(x["n_calls"]) for x in ca_roles), 1
+                )
+                calm_n = max(sum(int(x["n_calls"]) for x in calm_roles), 1)
+                calm_unc = sum(float(x.get("latched_uncertainty_rate", 0.0)) * int(x["n_calls"]) for x in calm_roles) / calm_n
+                calm_deesc = sum(float(x.get("latched_deescalation_rate", 0.0)) * int(x["n_calls"]) for x in calm_roles) / calm_n
+                sim_s = (
+                    f"; `SIMSAMU` `{rdis_far:.1%}` calm/angry `R-DIS` "
+                    f"(`{sim_d.get('deployed_far', 0.0):.1%}` calm `R-DEESC` / `{calm_unc:.1%}` unc"
+                    f"{'' if abs(calm_deesc - float(sim_d.get('deployed_far', 0.0))) < 1e-3 else f', {calm_deesc:.1%} deesc'}, "
+                    f"AUROC `{sim_d.get('auroc_mean_p', 0.0):.3f}`)"
+                    if sim_d
+                    else f"; `SIMSAMU` `{rdis_far:.1%}` calm/angry `R-DIS`"
+                )
+            elif sim_d:
+                sim_s = f"; `SIMSAMU` `{sim_d['deployed_far']:.1%}` any-latch (AUROC `{sim_d.get('auroc_mean_p', 0.0):.3f}`)"
+            else:
+                sim_s = ""
+            v2_note = (
+                f"; ext. 50–60s `Meta EARS` (`n=200`): `{ears_d['call_level_distress_recall']:.1%}` recall @ "
+                f"`{ears_d['call_level_false_handoff_rate']:.1%}` full / `{ears_d['combined_non_distress_exposure_far']:.1%}` exp. FAR{ang_s}{sim_s}"
+            )
     prec_str = ""
     if exp_roi and full_roi:
         full_val = full_roi["phase2_3_distress_routing_net_value_inr"]
@@ -145,6 +183,14 @@ def generate_results_summary_table(root: Path) -> Path:
             if "valence" in p1a
             else f"Valence `{ka.get('valence', 0.0):.4f}`"
         )
+        dom_cal = ho.get("domain_calibrated_5class_metrics") or {}
+        dom_cal_note = ""
+        if dom_cal:
+            d_per = dom_cal.get("per_class_recall") or {}
+            dom_cal_note = (
+                f"; 2-spk post-hoc 5-cls cal -> UAR `{dom_cal.get('uar_5class', 0.0):.4f}`, "
+                f"`stressed` `{d_per.get('stressed', 0.0):.1%}`, `resigned` `{d_per.get('resigned', 0.0):.1%}`"
+            )
         hr_footnote = (
             f"\n> **Blind 3-Rater Human-Grounded Indian Supplement (`eval/indian_human_rater_report.json`, `n={hr.get('n_total_clips', 148)}` clips, `7` spk):** "
             f"Krippendorff's $\\alpha$: Arousal `{ka.get('arousal', 0.0):.4f}`, Binary Distressed `{ka.get('binary_distressed', 0.0):.4f}`, "
@@ -152,7 +198,7 @@ def generate_results_summary_table(root: Path) -> Path:
             f"`{cs_sum.get('contradiction_clips_unanimous_match', 0)}/{cs_sum.get('contradiction_clips_total', 0)}` unanimous 3/3 match on contradiction prosody clips. "
             f"Held-out `SPK_03..07` (`n={ho.get('n_clips', 0)}`, 2-spk affine cal on `SPK_01..02`): "
             f"Arousal CCC `{ho.get('arousal_ccc', 0.0):.4f}`, Valence CCC `{ho.get('valence_ccc', 0.0):.4f}`, "
-            f"5-Class UAR `{ho.get('uar_5class', 0.0):.4f}` (all-148 binary distress AUROC `{az.get('binary_distress_auroc', 0.0):.4f}` / held-out `{ho.get('binary_distress_auroc', 0.0):.4f}`).\n"
+            f"5-Class UAR `{ho.get('uar_5class', 0.0):.4f}`{dom_cal_note} (all-148 binary distress AUROC `{az.get('binary_distress_auroc', 0.0):.4f}` / held-out `{ho.get('binary_distress_auroc', 0.0):.4f}`).\n"
         )
 
     if ens_c.get("ssl_specialist_onnx"):
@@ -167,18 +213,45 @@ def generate_results_summary_table(root: Path) -> Path:
             f"`dual_branch_stage_c_fp32.onnx` + `<1 ms` HistGBDT ONNX, `pcen_v2_8k`) + Hardened SafetyGate & CRM Staging"
         )
 
+    ka_top = hr.get("krippendorff_alpha", {}) if hr else {}
+    ho_top = hr.get("held_out_indian_metrics", {}) if hr else {}
+    if ho_top:
+        arousal_val_cell = (
+            f"**{db_m['arousal_ccc']:.4f}** *(EN label proxy)*; "
+            f"**{ho_top['arousal_ccc']:.4f}** *(Indian human-rated GT)* "
+            f"(Tier-0 EN proxy: `{t0_m['arousal_ccc']:.4f}`)"
+        )
+        valence_val_cell = (
+            f"**{db_m['valence_ccc']:.4f}** *(EN label proxy)*; "
+            f"**{ho_top['valence_ccc']:.4f}** *(Indian human-rated GT)* "
+            f"(Tier-0 EN proxy: `{t0_m['valence_ccc']:.4f}`)"
+        )
+        arousal_set_cell = (
+            f"**Formulaic Proxy:** EN `CREMA-D + RAVDESS` (`n={n_test_en}`, {n_en_spk} spk, Russell circumplex proxy from discrete labels) · "
+            f"**Human-Rated GT:** Held-out Indian `SPK_03..07` (`n={ho_top.get('n_clips', 104)}`, blind 3-rater continuous GT, $\\alpha=$ `{ka_top.get('arousal', 0.0):.4f}`)"
+        )
+        valence_set_cell = (
+            f"**Formulaic Proxy:** EN `CREMA-D + RAVDESS` (`n={n_test_en}`, {n_en_spk} spk, Russell circumplex proxy from discrete labels) · "
+            f"**Human-Rated GT:** Held-out Indian `SPK_03..07` (`n={ho_top.get('n_clips', 104)}`, blind 3-rater continuous GT, $\\alpha=$ `{ka_top.get('valence', 0.0):.4f}`)"
+        )
+    else:
+        arousal_val_cell = f"**{db_m['arousal_ccc']:.4f}** *(EN label proxy)* (Tier-0 EN proxy: `{t0_m['arousal_ccc']:.4f}`)"
+        valence_val_cell = f"**{db_m['valence_ccc']:.4f}** *(EN label proxy)* (Tier-0 EN proxy: `{t0_m['valence_ccc']:.4f}`)"
+        arousal_set_cell = f"Held-out EN `CREMA-D + RAVDESS` (`n={n_test_en}`, {n_en_spk} unseen spk, 8 kHz, formulaic Russell circumplex proxy from discrete labels)"
+        valence_set_cell = arousal_set_cell
+
     md = f"""# EQlizer {ver_tag} — Results Summary Table (`constraints.md` §5 & §8)
 
-*Generated reproducibly via `make reproduce` on frozen speaker-independent held-out splits (`{corpora_str}`, 50/50 clean+noisy unseen `G.711 A-law`). Promoted runtime: {promo_desc}.*
+*Generated reproducibly via `make reproduce` (`eval/reproduce_all.py`: `dual_branch_results.json`, `invariance_results.json`, `call_sim_results.json`, `call_sim_results_100.json`, `call_sim_v2_results.json` when mounted, `fairness_results.json`, Indian eval/rater reports) on frozen speaker-independent held-out splits (`{corpora_str}`, 50/50 clean+noisy unseen `G.711 A-law`). Promoted runtime: {promo_desc}.*
 
 | # | Official Metric (`constraints.md` §5) | EQlizer Value | Test Set Used | Baseline Value |
 |---:|---|---|---|---|
-| 1a | **Arousal CCC** | **{db_m['arousal_ccc']:.4f}** (Tier-0: `{t0_m['arousal_ccc']:.4f}`) | Held-out EN `CREMA-D + RAVDESS` (`n={n_test_en}`, {n_en_spk} unseen spk, 8 kHz, Russell circumplex proxy) | `eGeMAPS+Ridge`: `{b1_m['arousal_ccc']:.4f}` |
-| 1b | **Valence CCC** | **{db_m['valence_ccc']:.4f}** (Tier-0: `{t0_m['valence_ccc']:.4f}`) | Held-out EN `CREMA-D + RAVDESS` (`n={n_test_en}`, {n_en_spk} unseen spk, 8 kHz, Russell circumplex proxy) | `eGeMAPS+Ridge`: `{b1_m['valence_ccc']:.4f}` |
+| 1a | **Arousal CCC** | {arousal_val_cell} | {arousal_set_cell} | `eGeMAPS+Ridge` (EN proxy): `{b1_m['arousal_ccc']:.4f}` |
+| 1b | **Valence CCC** | {valence_val_cell} | {valence_set_cell} | `eGeMAPS+Ridge` (EN proxy): `{b1_m['valence_ccc']:.4f}` |
 | 2 | **Discrete 5-Class UAR** | **{db_m['uar_5class']:.4f}** (95% spk CI: `{db_m['uar_speaker_ci95']}`; traj: `{db_m.get('uar_5class_traj', db_m.get('uar_5class_cold', db_m['uar_5class'])):.4f}`; Tier-0: `{t0_m['uar_5class']:.4f}`{boot_note}) | Held-out EN (`n={n_test_en}`, {n_en_spk} spk) + HI 4-cls UAR `{db['iitkgp_hi_test']['uar_4class_leakfree']:.4f}` (`n={n_test_hi}`, {n_hi_spk} spk) | `eGeMAPS+LogReg`: `{db.get('baseline_logreg_en_uar_cold', b1_m['uar_5class']):.4f}` |
 | 3 | **Content-Invariance Ablation** | Matched-text UAR **{eq_inv_uar:.4f}** (`+{inv['matched_text_ablation']['uar_gain_over_text']:.4f}` vs text); Reversed-speech Arousal $r=$ **`{inv['time_reversed_stability']['arousal_forward_vs_reversed_pearson_r']:.4f}`**; {inv['n_unique_sentences']}-way Lexical probe {pre_grl_str}`{probe_info['post_grl_probe_accuracy']:.4f}` vs `{probe_info['chance_accuracy']:.4f}` chance (`{probe_info['ratio_to_chance']}x`){bn_str} | Matched-text held-out clips (`n={inv['n_test_matched_clips']}`) | Text-only baseline: `{inv['matched_text_ablation']['text_only_baseline_uar']:.4f}` |
 | 4 | **PTP Commitment Credibility (Stretch)** | **not attempted** *(gated behind Core-Complete per `DECISIONS.md`)* | — | — |
-| 5 | **Distress Recall @ Stated Call-Level FAR** | **{cs['call_level_distress_recall']:.2%}** (CI95 `{rec_ci}`) recall @ **{cs['call_level_false_handoff_rate']:.2%}** (CI95 `{far_ci}`) full-call FAR / **{comb_far:.2%}** combined exposure FAR (median latch: `{cs['median_time_to_latch_sec']}s`, abstention: `{cs['uncertainty_abstention_rate']:.2%}`{n100_note}{prec_str}) | Crossfaded held-out calls (`n={cs['n_distress_calls'] + cs['n_non_distress_calls']}`, `tau={cs['tau_distress']}`, `tau_hi={cs['tau_hi']}`, `k={cs['k_hits']}/{cs['n_window']}`, 50/50 clean+noisy G.711 A-law) | Unweighted frame softmax (1-frame latches >80% FAR) |
+| 5 | **Distress Recall @ Stated Call-Level FAR** | **{cs['call_level_distress_recall']:.2%}** (CI95 `{rec_ci}`) recall @ **{cs['call_level_false_handoff_rate']:.2%}** (CI95 `{far_ci}`) full-call FAR / **{comb_far:.2%}** combined exposure FAR (median latch: `{cs['median_time_to_latch_sec']}s`, abstention: `{cs['uncertainty_abstention_rate']:.2%}`{n100_note}{v2_note}{prec_str}) | Crossfaded held-out calls (`n={cs['n_distress_calls'] + cs['n_non_distress_calls']}`, `tau={cs['tau_distress']}`, `tau_hi={cs['tau_hi']}`, `k={cs['k_hits']}/{cs['n_window']}`, 50/50 clean+noisy G.711 A-law) | Unweighted frame softmax (1-frame latches >80% FAR) |
 | 6 | **Demographic Fairness Gaps ($\\Delta_{{\\max}}$ UAR)** | EN Gender UAR $\\Delta =$ **`{gender_gap:.4f}`**{gender_dis_str}{strat_gender_str}, Age (`18–30 / 31–50`, `n_spk>=2`) UAR $\\Delta =$ **`{age_gap:.4f}`**{age_31_50_str} *(all HI slices carry `low_speaker_sample_warning: true`)* | `{corpora_str}` held-out speakers ({n_test_spk} speakers, speaker-cluster bootstrap CIs, evaluated at deployed `tau={deployed_tau}`) | Reported with 95% CIs + PR-AUC/AUROC |
 | 7 | **Streaming CPU Latency (1 Hz vs `<500 ms` SLA)** | **`p50 = {lat_p50:.1f} ms`, `p95 = {lat_p95:.1f} ms`** (incl. SafetyGate + real disk-WAL SQLite `synchronous=FULL`) | {lat_chunks} continuous 1 Hz 8 kHz chunks on CPU | Real `WavLM-Base` L0–L6 FP32: `1,867.3 ms p95` (killed) |
 {hr_footnote}"""
@@ -232,6 +305,8 @@ if __name__ == "__main__":
         _s1_obj = json.loads(_s1_path.read_text(encoding="utf-8")) if _s1_path.exists() else {}
         _s1_obj["v52_paired_speaker_bootstrap_en_test"] = _v52_boot
         _s1_path.write_text(json.dumps(_s1_obj, indent=2), encoding="utf-8")
+    if (models / "dual_branch_fp32.onnx").exists() and manifest.exists():
+        evaluate_dual_branch_results(root_dir)
     run_invariance_suite(manifest, models, root_dir / "eval" / "invariance_results.json")
     sweep_path = root_dir / "eval" / "operating_point_sweep.json"
     if args.full_sweep:
@@ -242,10 +317,7 @@ if __name__ == "__main__":
         run_300s_benchmark(root_dir)
     elif sweep_path.exists() or (models / "ensemble_config.json").exists():
         gcfg = load_runtime_gate_config(models, fallback_sweep_json=sweep_path)
-        simulate_calls_and_eval(
-            manifest,
-            models,
-            root_dir / "eval" / "call_sim_results.json",
+        cs_kwargs = dict(
             tau_distress=gcfg.tau_distress,
             tau_hi=gcfg.tau_hi,
             k_hits=gcfg.k_hits,
@@ -257,8 +329,39 @@ if __name__ == "__main__":
             max_norm_entropy=gcfg.max_norm_entropy,
             entropy_abstain_floor=gcfg.entropy_abstain_floor,
         )
+        simulate_calls_and_eval(
+            manifest,
+            models,
+            root_dir / "eval" / "call_sim_results.json",
+            n_calls_per_class=30,
+            **cs_kwargs,
+        )
+        res_100 = simulate_calls_and_eval(
+            manifest,
+            models,
+            root_dir / "eval" / "call_sim_results_100.json",
+            n_calls_per_class=100,
+            **cs_kwargs,
+        )
+        if sweep_path.exists():
+            swp_doc = json.loads(sweep_path.read_text(encoding="utf-8"))
+            ht = swp_doc.get("held_out_test_result")
+            if isinstance(ht, dict):
+                ht["held_out_test_n100_tight_ci"] = {
+                    "n_calls_per_class": 100,
+                    "call_level_distress_recall": res_100["call_level_distress_recall"],
+                    "call_level_distress_recall_ci95": res_100["call_level_distress_recall_ci95"],
+                    "call_level_false_handoff_rate": res_100["call_level_false_handoff_rate"],
+                    "call_level_false_handoff_rate_ci95": res_100["call_level_false_handoff_rate_ci95"],
+                    "combined_non_distress_exposure_far": res_100["combined_non_distress_exposure_far"],
+                    "combined_non_distress_exposure_far_ci95": res_100["combined_non_distress_exposure_far_ci95"],
+                    "median_time_to_latch_sec": res_100["median_time_to_latch_sec"],
+                }
+                sweep_path.write_text(json.dumps(swp_doc, indent=2), encoding="utf-8")
     else:
-        simulate_calls_and_eval(manifest, models, root_dir / "eval" / "call_sim_results.json")
+        simulate_calls_and_eval(manifest, models, root_dir / "eval" / "call_sim_results.json", n_calls_per_class=30)
+        simulate_calls_and_eval(manifest, models, root_dir / "eval" / "call_sim_results_100.json", n_calls_per_class=100)
+    run_call_sim_v2(root_dir)
     run_fairness_audit(manifest, models, root_dir / "eval" / "fairness_results.json")
     if (root_dir / "local_audio" / "meta.csv").exists():
         from eval.eval_indian_set import run_indian_eval

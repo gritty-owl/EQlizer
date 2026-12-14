@@ -683,12 +683,16 @@ def test_gate_config_full_bounds_validation() -> None:
         n_window=1,
         hi_streak_req=1,
         quad_streak_req=1,
+        hardship_quad_streak_req=1,
+        stressed_quad_streak_req=1,
         max_abstain_streak=1,
         deescalation_max_windows=1,
         silence_decay_windows=1,
         tau_distress=1.0,
         tau_hi=1.0,
         quad_min_p_distress=0.0,
+        hardship_quad_min_p_resigned=0.0,
+        stressed_quad_min_p_stressed=0.0,
         entropy_abstain_floor=0.0,
         pause_clarify_thr=0.0,
         min_voiced_ratio=1.0,
@@ -699,11 +703,26 @@ def test_gate_config_full_bounds_validation() -> None:
         valence_hi_arousal_thr=-1.0,
         arousal_hi_thr=1.0,
         quiet_distress_valence_thr=-1.0,
+        hardship_quad_arousal_thr=-1.0,
+        hardship_quad_valence_thr=-1.0,
+        stressed_quad_arousal_thr=-1.0,
+        stressed_quad_valence_thr=-1.0,
         min_snr_db=-20.0,
         deescalation_arousal_drop=0.0,
     )
     assert ok_min.silence_decay_windows == 1
-    assert GateConfig(quad_min_p_distress=1.0, entropy_abstain_floor=1.0, pause_clarify_thr=1.0, deescalation_arousal_drop=2.0).tau_hi == 0.85
+    assert GateConfig(
+        quad_min_p_distress=1.0,
+        hardship_quad_min_p_resigned=1.0,
+        stressed_quad_min_p_stressed=1.0,
+        hardship_quad_arousal_thr=1.0,
+        hardship_quad_valence_thr=1.0,
+        stressed_quad_arousal_thr=1.0,
+        stressed_quad_valence_thr=1.0,
+        entropy_abstain_floor=1.0,
+        pause_clarify_thr=1.0,
+        deescalation_arousal_drop=2.0,
+    ).tau_hi == 0.85
 
     invalid_cases = [
         dict(k_hits=0),
@@ -713,6 +732,8 @@ def test_gate_config_full_bounds_validation() -> None:
         dict(k_hits=6, n_window=5),
         dict(hi_streak_req=0),
         dict(quad_streak_req=0),
+        dict(hardship_quad_streak_req=0),
+        dict(stressed_quad_streak_req=0),
         dict(max_abstain_streak=0),
         dict(deescalation_max_windows=0),
         dict(silence_decay_windows=0),
@@ -724,6 +745,10 @@ def test_gate_config_full_bounds_validation() -> None:
         dict(tau_distress=0.60, tau_hi=0.50),
         dict(quad_min_p_distress=-0.01),
         dict(quad_min_p_distress=1.01),
+        dict(hardship_quad_min_p_resigned=-0.01),
+        dict(hardship_quad_min_p_resigned=1.01),
+        dict(stressed_quad_min_p_stressed=-0.01),
+        dict(stressed_quad_min_p_stressed=1.01),
         dict(entropy_abstain_floor=-0.01),
         dict(pause_clarify_thr=1.01),
         dict(min_voiced_ratio=0.0),
@@ -735,6 +760,14 @@ def test_gate_config_full_bounds_validation() -> None:
         dict(valence_hi_arousal_thr=-1.01),
         dict(arousal_hi_thr=1.01),
         dict(quiet_distress_valence_thr=-1.01),
+        dict(hardship_quad_arousal_thr=-1.01),
+        dict(hardship_quad_arousal_thr=1.01),
+        dict(hardship_quad_valence_thr=-1.01),
+        dict(hardship_quad_valence_thr=1.01),
+        dict(stressed_quad_arousal_thr=-1.01),
+        dict(stressed_quad_arousal_thr=1.01),
+        dict(stressed_quad_valence_thr=-1.01),
+        dict(stressed_quad_valence_thr=1.01),
         dict(min_snr_db=float("nan")),
         dict(min_snr_db=float("inf")),
         dict(deescalation_arousal_drop=-0.01),
@@ -812,3 +845,134 @@ def test_silence_streak_decay_and_wrapper_uncertainty_badge() -> None:
     assert g_p._promo_hi_streak == 0 and g_p._promo_quad_streak == 0 and len(g_p._promo_hist) == 0 and g_p._promo_cusum == 0.0
     assert g_p.decide(hi, _ctx()).reason_codes == ("R-PERSISTENT-UNCERTAINTY",)
     assert g_p.decide(hi, _ctx()).reason_codes == ("R-DISTRESS", "R-PERSISTENT-UNCERTAINTY")
+
+
+def test_circumplex_hardship_and_stressed_quadrants() -> None:
+    """Verify exact boundaries, 2-hit hysteresis, and clean streak resets for circumplex R-HARDSHIP and R-ELEVATED."""
+    hardship_obs = _obs(arousal=0.10, valence=-0.20, probs=(0.72, 0.05, 0.05, 0.08, 0.10))
+    stressed_obs = _obs(arousal=0.35, valence=0.05, probs=(0.65, 0.15, 0.05, 0.05, 0.10))
+    calm_obs = _obs(arousal=0.0, valence=0.20, probs=(0.80, 0.05, 0.05, 0.05, 0.05))
+    sil_obs = _obs(voiced_ratio=0.149)
+
+    # 1. R-HARDSHIP circumplex path: 2 consecutive hits at exact boundary -> offer restructuring (DPD 45 vs 105)
+    g_hr = SafetyGate()
+    d_hr1 = g_hr.decide(hardship_obs, _ctx(dpd_bucket=45))
+    assert d_hr1.reason_codes == ("R-NORMAL",)
+    assert g_hr._hardship_quad_streak == 1
+    d_hr2 = g_hr.decide(hardship_obs, _ctx(dpd_bucket=45))
+    assert d_hr2.action == "offer a restructuring option"
+    assert d_hr2.reason_codes == ("R-HARDSHIP",)
+    assert d_hr2.latched_in_call is False
+    assert d_hr2.account_locked_sqlite is False
+    assert d_hr2.policy_eligibility_check_required is True
+    assert d_hr2.crm_staged_action == "SURFACE_POLICY_APPROVED_HARDSHIP_OPTIONS"
+
+    d_hr3 = g_hr.decide(hardship_obs, _ctx(dpd_bucket=105))
+    assert d_hr3.reason_codes == ("R-HARDSHIP",)
+    assert d_hr3.crm_staged_action == "LOG_HARDSHIP_REQUEST_FOR_CREDIT_REVIEW"
+
+    # Near-misses on any of the 3 conditions never advance streak
+    for miss_obs in (
+        _obs(arousal=0.11, valence=-0.20, probs=(0.72, 0.05, 0.05, 0.08, 0.10)),
+        _obs(arousal=0.10, valence=-0.19, probs=(0.72, 0.05, 0.05, 0.08, 0.10)),
+        _obs(arousal=0.10, valence=-0.20, probs=(0.721, 0.05, 0.05, 0.079, 0.10)),
+    ):
+        g_miss = SafetyGate()
+        for _ in range(3):
+            d_m = g_miss.decide(miss_obs, _ctx())
+            assert d_m.reason_codes == ("R-NORMAL",)
+            assert g_miss._hardship_quad_streak == 0
+
+    # Streak resets on calm, low-SNR uncertainty, distress candidate, R-ELEVATED, and silence decay
+    g_hr_rst = SafetyGate(cfg=GateConfig(silence_decay_windows=2))
+    assert g_hr_rst.decide(hardship_obs, _ctx()).reason_codes == ("R-NORMAL",)
+    assert g_hr_rst.decide(calm_obs, _ctx()).reason_codes == ("R-NORMAL",)
+    assert g_hr_rst._hardship_quad_streak == 0
+    assert g_hr_rst.decide(hardship_obs, _ctx()).reason_codes == ("R-NORMAL",)
+    assert g_hr_rst.decide(_obs(snr_db=2.0), _ctx()).reason_codes == ("R-UNCERTAIN-AUDIO",)
+    assert g_hr_rst._hardship_quad_streak == 0
+    assert g_hr_rst.decide(hardship_obs, _ctx()).reason_codes == ("R-NORMAL",)
+    assert g_hr_rst.decide(_obs(probs=(0.05, 0.05, 0.05, 0.05, 0.80)), _ctx()).reason_codes == ("R-DISTRESS-CANDIDATE",)
+    assert g_hr_rst._hardship_quad_streak == 0
+    assert g_hr_rst.decide(hardship_obs, _ctx()).reason_codes == ("R-NORMAL",)
+    assert g_hr_rst.decide(_obs(probs=(0.10, 0.10, 0.65, 0.10, 0.05)), _ctx()).reason_codes == ("R-ELEVATED",)
+    assert g_hr_rst._hardship_quad_streak == 0
+    assert g_hr_rst.decide(hardship_obs, _ctx()).reason_codes == ("R-NORMAL",)
+    assert g_hr_rst.decide(sil_obs, _ctx()).reason_codes == ("R-SILENCE-WAIT",)
+    assert g_hr_rst._hardship_quad_streak == 1  # < silence_decay_windows=2 preserves streak
+    assert g_hr_rst.decide(sil_obs, _ctx()).reason_codes == ("R-SILENCE-WAIT",)
+    assert g_hr_rst._hardship_quad_streak == 0
+    assert g_hr_rst.decide(hardship_obs, _ctx()).reason_codes == ("R-NORMAL",)
+
+    # 2. R-ELEVATED circumplex path: 2 consecutive hits at exact boundary -> non-latching slow down and empathise
+    g_st = SafetyGate()
+    d_st1 = g_st.decide(stressed_obs, _ctx())
+    assert d_st1.reason_codes == ("R-NORMAL",)
+    assert g_st._stressed_quad_streak == 1
+    d_st2 = g_st.decide(stressed_obs, _ctx())
+    assert d_st2.action == "slow down and empathise"
+    assert d_st2.reason_codes == ("R-ELEVATED",)
+    assert d_st2.deescalation_windows_active == 0
+    assert d_st2.latched_in_call is False
+    assert d_st2.account_locked_sqlite is False
+    assert d_st2.uncertainty_badge is False
+    assert d_st2.queue_tier == "NONE"
+
+    # Circumplex fallback NEVER advances de-escalation timer or latches R-DEESCALATION-FAILED, and breaks angry streak
+    angry_hi = _obs(arousal=0.60, valence=-0.30, probs=(0.10, 0.10, 0.65, 0.05, 0.10))
+    assert g_st.decide(angry_hi, _ctx()).deescalation_windows_active == 1
+    assert g_st._deesc_windows == 1
+    assert g_st._deesc_start_arousal is not None
+    # One circumplex-only window (streak resets to 1 after angry_hi) drops back to R-NORMAL and resets de-escalation
+    d_brk = g_st.decide(stressed_obs, _ctx())
+    assert d_brk.reason_codes == ("R-NORMAL",)
+    assert g_st._deesc_windows == 0
+    assert g_st._deesc_start_arousal is None
+    for _ in range(30):
+        d_keep = g_st.decide(stressed_obs, _ctx())
+        assert d_keep.reason_codes == ("R-ELEVATED",)
+        assert d_keep.latched_in_call is False
+        assert d_keep.deescalation_windows_active == 0
+
+    # Near-misses on any of the 3 conditions never advance stressed streak
+    for miss_st in (
+        _obs(arousal=0.34, valence=0.05, probs=(0.65, 0.15, 0.05, 0.05, 0.10)),
+        _obs(arousal=0.35, valence=0.06, probs=(0.65, 0.15, 0.05, 0.05, 0.10)),
+        _obs(arousal=0.35, valence=0.05, probs=(0.651, 0.149, 0.05, 0.05, 0.10)),
+    ):
+        g_ms = SafetyGate()
+        for _ in range(3):
+            assert g_ms.decide(miss_st, _ctx()).reason_codes == ("R-NORMAL",)
+            assert g_ms._stressed_quad_streak == 0
+
+    # Stressed streak resets on calm, low-SNR uncertainty, distress candidate, and silence decay
+    g_st_rst = SafetyGate(cfg=GateConfig(silence_decay_windows=2))
+    assert g_st_rst.decide(stressed_obs, _ctx()).reason_codes == ("R-NORMAL",)
+    assert g_st_rst.decide(calm_obs, _ctx()).reason_codes == ("R-NORMAL",)
+    assert g_st_rst._stressed_quad_streak == 0
+    assert g_st_rst.decide(stressed_obs, _ctx()).reason_codes == ("R-NORMAL",)
+    assert g_st_rst.decide(_obs(snr_db=2.0), _ctx()).reason_codes == ("R-UNCERTAIN-AUDIO",)
+    assert g_st_rst._stressed_quad_streak == 0
+    assert g_st_rst.decide(stressed_obs, _ctx()).reason_codes == ("R-NORMAL",)
+    assert g_st_rst.decide(_obs(probs=(0.05, 0.05, 0.05, 0.05, 0.80)), _ctx()).reason_codes == ("R-DISTRESS-CANDIDATE",)
+    assert g_st_rst._stressed_quad_streak == 0
+    assert g_st_rst.decide(stressed_obs, _ctx()).reason_codes == ("R-NORMAL",)
+    assert g_st_rst.decide(sil_obs, _ctx()).reason_codes == ("R-SILENCE-WAIT",)
+    assert g_st_rst._stressed_quad_streak == 1
+    assert g_st_rst.decide(sil_obs, _ctx()).reason_codes == ("R-SILENCE-WAIT",)
+    assert g_st_rst._stressed_quad_streak == 0
+    assert g_st_rst.decide(stressed_obs, _ctx()).reason_codes == ("R-NORMAL",)
+
+    # Priority: R-ELEVATED beats R-HARDSHIP even if both circumplex conditions could overlap under custom config
+    g_pri = SafetyGate(
+        cfg=GateConfig(
+            hardship_quad_arousal_thr=0.50,
+            hardship_quad_valence_thr=0.10,
+            hardship_quad_min_p_resigned=0.05,
+            hardship_quad_streak_req=1,
+            stressed_quad_streak_req=1,
+        )
+    )
+    d_pri = g_pri.decide(_obs(arousal=0.40, valence=0.0, probs=(0.65, 0.15, 0.05, 0.10, 0.05)), _ctx())
+    assert d_pri.reason_codes == ("R-ELEVATED",)
+    assert g_pri._hardship_quad_streak == 0

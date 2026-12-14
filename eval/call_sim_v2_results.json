@@ -42,87 +42,13 @@
     "window_metrics": {
       "n_pos_voiced_windows": 2337,
       "n_neg_voiced_windows": 4931,
-      "window_auroc": 0.7714,
-      "window_pr_auc": 0.67,
-      "empirical_speaker_icc_rho": 0.3117,
-      "calm_pop_logit_median": -2.3079
+      "window_auroc": 0.768,
+      "window_pr_auc": 0.666,
+      "empirical_speaker_icc_rho": 0.3094,
+      "calm_pop_logit_median": -2.2821
     },
     "diagnostic_offline_only": {
-      "stateless_classic_far_le_4_5pct": {
-        "tau": 0.5,
-        "tau_hi": 0.95,
-        "k": 5,
-        "n": 7,
-        "cusum_threshold": 0.0,
-        "cusum_drift": 0.35,
-        "cusum_prior": 0.12,
-        "n_distress_calls": 100,
-        "n_non_distress_calls": 100,
-        "call_level_distress_recall": 0.57,
-        "call_level_distress_recall_ci95": [
-          0.4722,
-          0.6627
-        ],
-        "call_level_false_handoff_rate": 0.04,
-        "call_level_false_handoff_rate_ci95": [
-          0.0157,
-          0.0984
-        ],
-        "premature_pre_onset_latch_rate": 0.05,
-        "combined_non_distress_exposure_far": 0.045,
-        "combined_non_distress_exposure_far_ci95": [
-          0.0239,
-          0.0833
-        ],
-        "median_time_to_latch_sec": 9.45,
-        "clean_recall": 0.7,
-        "noisy_recall": 0.44,
-        "anger_negative_far": 0.0,
-        "by_distress_style_recall": {
-          "emo_distress_freeform": 0.68,
-          "emo_fear_freeform": 0.4,
-          "emo_pain_freeform": 0.72,
-          "emo_sadness_freeform": 0.48
-        }
-      },
-      "stateless_cusum_far_le_4_5pct": null,
-      "stateless_classic_far_le_10pct": {
-        "tau": 0.45,
-        "tau_hi": 0.95,
-        "k": 5,
-        "n": 7,
-        "cusum_threshold": 0.0,
-        "cusum_drift": 0.35,
-        "cusum_prior": 0.12,
-        "n_distress_calls": 100,
-        "n_non_distress_calls": 100,
-        "call_level_distress_recall": 0.62,
-        "call_level_distress_recall_ci95": [
-          0.5221,
-          0.709
-        ],
-        "call_level_false_handoff_rate": 0.06,
-        "call_level_false_handoff_rate_ci95": [
-          0.0278,
-          0.1248
-        ],
-        "premature_pre_onset_latch_rate": 0.06,
-        "combined_non_distress_exposure_far": 0.06,
-        "combined_non_distress_exposure_far_ci95": [
-          0.0347,
-          0.1019
-        ],
-        "median_time_to_latch_sec": 7.73,
-        "clean_recall": 0.74,
-        "noisy_recall": 0.5,
-        "anger_negative_far": 0.0,
-        "by_distress_style_recall": {
-          "emo_distress_freeform": 0.68,
-          "emo_fear_freeform": 0.4,
-          "emo_pain_freeform": 0.8,
-          "emo_sadness_freeform": 0.6
-        }
-      },
+      "causal_baseline_already_applied_in_runtime": true,
       "gated_eb_causal_baseline_classic_far_le_4_5pct": {
         "tau": 0.5,
         "tau_hi": 0.95,
@@ -133,10 +59,10 @@
         "cusum_prior": 0.12,
         "n_distress_calls": 100,
         "n_non_distress_calls": 100,
-        "call_level_distress_recall": 0.57,
+        "call_level_distress_recall": 0.58,
         "call_level_distress_recall_ci95": [
-          0.4722,
-          0.6627
+          0.4821,
+          0.672
         ],
         "call_level_false_handoff_rate": 0.04,
         "call_level_false_handoff_rate_ci95": [
@@ -149,15 +75,15 @@
           0.0239,
           0.0833
         ],
-        "median_time_to_latch_sec": 9.45,
+        "median_time_to_latch_sec": 9.14,
         "clean_recall": 0.7,
-        "noisy_recall": 0.44,
+        "noisy_recall": 0.46,
         "anger_negative_far": 0.0,
         "by_distress_style_recall": {
           "emo_distress_freeform": 0.68,
           "emo_fear_freeform": 0.4,
           "emo_pain_freeform": 0.72,
-          "emo_sadness_freeform": 0.48
+          "emo_sadness_freeform": 0.52
         }
       },
       "gated_eb_causal_baseline_cusum_far_le_4_5pct": null,
@@ -187,7 +113,7 @@
           0.0347,
           0.1019
         ],
-        "median_time_to_latch_sec": 7.73,
+        "median_time_to_latch_sec": 7.43,
         "clean_recall": 0.74,
         "noisy_recall": 0.5,
         "anger_negative_far": 0.0,
@@ -208,64 +134,88 @@
         "mean_caller_dur_sec": 77.8,
         "latched_distress_rate": 0.0,
         "latched_any_rate": 0.2222,
-        "mean_p90_distress": 0.0856,
-        "mean_max_distress": 0.2746
+        "latched_uncertainty_rate": 0.0,
+        "latched_deescalation_rate": 0.2222,
+        "latched_corrupt_rate": 0.0,
+        "mean_p90_distress": 0.0888,
+        "mean_max_distress": 0.2934
       },
       "Cooperative": {
         "n_calls": 5,
         "mean_caller_dur_sec": 81.6,
         "latched_distress_rate": 0.0,
         "latched_any_rate": 0.4,
-        "mean_p90_distress": 0.0261,
-        "mean_max_distress": 0.0825
+        "latched_uncertainty_rate": 0.0,
+        "latched_deescalation_rate": 0.4,
+        "latched_corrupt_rate": 0.0,
+        "mean_p90_distress": 0.0275,
+        "mean_max_distress": 0.0837
       },
       "Frightened": {
         "n_calls": 7,
         "mean_caller_dur_sec": 106.5,
         "latched_distress_rate": 0.0,
         "latched_any_rate": 0.2857,
-        "mean_p90_distress": 0.0643,
-        "mean_max_distress": 0.2677
+        "latched_uncertainty_rate": 0.0,
+        "latched_deescalation_rate": 0.2857,
+        "latched_corrupt_rate": 0.0,
+        "mean_p90_distress": 0.0675,
+        "mean_max_distress": 0.2725
       },
       "Impassive": {
         "n_calls": 7,
         "mean_caller_dur_sec": 82.6,
         "latched_distress_rate": 0.0,
         "latched_any_rate": 0.1429,
-        "mean_p90_distress": 0.0406,
-        "mean_max_distress": 0.1252
+        "latched_uncertainty_rate": 0.0,
+        "latched_deescalation_rate": 0.1429,
+        "latched_corrupt_rate": 0.0,
+        "mean_p90_distress": 0.0412,
+        "mean_max_distress": 0.1332
       },
       "Incomprehensible": {
         "n_calls": 12,
         "mean_caller_dur_sec": 82.3,
         "latched_distress_rate": 0.0,
         "latched_any_rate": 0.0833,
-        "mean_p90_distress": 0.0548,
-        "mean_max_distress": 0.2534
+        "latched_uncertainty_rate": 0.0,
+        "latched_deescalation_rate": 0.0833,
+        "latched_corrupt_rate": 0.0,
+        "mean_p90_distress": 0.0556,
+        "mean_max_distress": 0.2561
       },
       "Procedural": {
         "n_calls": 6,
         "mean_caller_dur_sec": 100.0,
         "latched_distress_rate": 0.0,
         "latched_any_rate": 0.5,
-        "mean_p90_distress": 0.0444,
-        "mean_max_distress": 0.1578
+        "latched_uncertainty_rate": 0.0,
+        "latched_deescalation_rate": 0.5,
+        "latched_corrupt_rate": 0.0,
+        "mean_p90_distress": 0.0462,
+        "mean_max_distress": 0.1627
       },
       "Shy": {
         "n_calls": 13,
         "mean_caller_dur_sec": 86.5,
         "latched_distress_rate": 0.1538,
         "latched_any_rate": 0.3846,
-        "mean_p90_distress": 0.1224,
-        "mean_max_distress": 0.2567
+        "latched_uncertainty_rate": 0.0,
+        "latched_deescalation_rate": 0.2308,
+        "latched_corrupt_rate": 0.0,
+        "mean_p90_distress": 0.1256,
+        "mean_max_distress": 0.2635
       },
       "Unknown": {
         "n_calls": 2,
         "mean_caller_dur_sec": 76.3,
         "latched_distress_rate": 0.0,
         "latched_any_rate": 0.0,
-        "mean_p90_distress": 0.0422,
-        "mean_max_distress": 0.293
+        "latched_uncertainty_rate": 0.0,
+        "latched_deescalation_rate": 0.0,
+        "latched_corrupt_rate": 0.0,
+        "mean_p90_distress": 0.0432,
+        "mean_max_distress": 0.2969
       }
     },
     "frightened_vs_calm_roles": {
@@ -273,18 +223,18 @@
       "n_neg": 18,
       "deployed_recall": 0.0,
       "deployed_far": 0.3333,
-      "auroc_mean_p": 0.7063,
+      "auroc_mean_p": 0.7302,
       "auroc_p90_p": 0.7143,
-      "auroc_max_p": 0.627
+      "auroc_max_p": 0.6429
     },
     "frightened_plus_incomp_vs_calm_roles": {
       "n_pos": 19,
       "n_neg": 18,
       "deployed_recall": 0.0,
       "deployed_far": 0.3333,
-      "auroc_mean_p": 0.6901,
-      "auroc_p90_p": 0.6959,
-      "auroc_max_p": 0.5936
+      "auroc_mean_p": 0.6667,
+      "auroc_p90_p": 0.6608,
+      "auroc_max_p": 0.6023
     }
   }
 }

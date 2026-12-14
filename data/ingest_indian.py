@@ -16,6 +16,7 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from eval.annotate_cli import _load_existing_rows, _pass1_backup_path, _pass2_recheck_path, is_flagged_row
@@ -47,6 +48,58 @@ def _fit_affine_1d(y_true: np.ndarray, y_pred: np.ndarray) -> tuple[float, float
         return 1.0, 0.0
     a, b = np.polyfit(y_pred, y_true, 1)
     return float(a), float(b)
+
+
+def _build_indian_adapter_features(rows_list: list[dict]) -> np.ndarray:
+    """Build 7-d domain-adaptation features [log(p0..p4), pred_arousal_raw, pred_valence_raw]."""
+    probs = np.array(
+        [[float(r[f"p_{st}"]) for st in STATE_NAMES] for r in rows_list],
+        dtype=np.float64,
+    )
+    log_p = np.log(np.clip(probs, 1e-6, 1.0))
+    av = np.array(
+        [[float(r["pred_arousal_raw"]), float(r["pred_valence_raw"])] for r in rows_list],
+        dtype=np.float64,
+    )
+    return np.hstack([log_p, av])
+
+
+def _fit_indian_5class_calibrator(
+    val_rows: list[dict],
+    c_reg: float = 0.3,
+) -> LogisticRegression | None:
+    """Fit leak-free 7-feature post-hoc 5-class logistic adapter strictly on val_cal speakers."""
+    if len(val_rows) < 4:
+        return None
+    y_val = np.array([int(r["human_state_idx"]) for r in val_rows], dtype=np.int64)
+    if len(np.unique(y_val)) < 2:
+        return None
+    x_val = _build_indian_adapter_features(val_rows)
+    return LogisticRegression(C=c_reg, class_weight="balanced", max_iter=1000).fit(x_val, y_val)
+
+
+def _compute_ovr_auroc_bundle(
+    rows_sub: list[dict],
+    yt_cls: np.ndarray,
+) -> tuple[dict[str, float | None], float | None]:
+    """Compute threshold-free raw 5-class one-vs-rest AUROCs and stressed-vs-calm arousal AUROC."""
+    ovr_auroc: dict[str, float | None] = {}
+    for c, st_name in enumerate(STATE_NAMES):
+        y_c = (yt_cls == c).astype(np.int64)
+        p_c = np.array([float(r[f"p_{st_name}"]) for r in rows_sub], dtype=np.float64)
+        ovr_auroc[st_name] = round(float(roc_auc_score(y_c, p_c)), 4) if len(np.unique(y_c)) > 1 else None
+
+    m_sc = np.isin(yt_cls, [0, 1])
+    if np.any(yt_cls == 0) and np.any(yt_cls == 1):
+        y_sc = (yt_cls[m_sc] == 1).astype(np.int64)
+        a_sc = np.array(
+            [float(r["pred_arousal_raw"]) for r, keep in zip(rows_sub, m_sc) if keep],
+            dtype=np.float64,
+        )
+        sc_arousal_auroc: float | None = round(float(roc_auc_score(y_sc, a_sc)), 4)
+    else:
+        sc_arousal_auroc = None
+    return ovr_auroc, sc_arousal_auroc
 
 
 def _resolve_wav_path(raw_path: str, metadata_csv: Path) -> Path:
@@ -152,6 +205,7 @@ def _summarize_subset_metrics(rows_sub: list[dict], deployed_tau: float) -> dict
     pr_auc = round(float(average_precision_score(yb, pb)), 4) if has_both else None
     rec_tau = round(float(np.mean(pb[yb == 1] >= deployed_tau)), 4) if np.any(yb == 1) else None
     far_tau = round(float(np.mean(pb[yb == 0] >= deployed_tau)), 4) if np.any(yb == 0) else None
+    per_class_ovr_auroc, stressed_vs_calm_arousal_auroc = _compute_ovr_auroc_bundle(rows_sub, yt_cls)
 
     return {
         "n_clips": len(rows_sub),
@@ -163,6 +217,8 @@ def _summarize_subset_metrics(rows_sub: list[dict], deployed_tau: float) -> dict
         "uar_5class_no_ties": round(uar_no_tie, 4),
         "uar_speaker_ci95": [round(lo, 4), round(hi, 4)],
         "per_class_recall": {STATE_NAMES[k]: round(v, 4) for k, v in per_cls.items()},
+        "per_class_ovr_auroc": per_class_ovr_auroc,
+        "stressed_vs_calm_arousal_auroc": stressed_vs_calm_arousal_auroc,
         "binary_distress_n_pos": int(np.sum(yb == 1)),
         "binary_distress_auroc": auroc,
         "binary_distress_pr_auc": pr_auc,
@@ -385,11 +441,21 @@ def ingest_and_evaluate_indian(
             }
         )
 
-    # Fit 2-parameter affine calibration ONLY on val_cal speakers
+    # Fit 2-parameter affine A/V calibration and 7-feature 5-class adapter ONLY on val_cal speakers
     val_r = [r for r in rows_out if r["split"] == "val_cal"]
     te_r = [r for r in rows_out if r["split"] == "held_out_test"]
     aa, ab = _fit_affine_1d(np.array([r["human_arousal"] for r in val_r]), np.array([r["pred_arousal_raw"] for r in val_r]))
     va, vb = _fit_affine_1d(np.array([r["human_valence"] for r in val_r]), np.array([r["pred_valence_raw"] for r in val_r]))
+
+    cal_c_reg = 0.3
+    cal_clf = _fit_indian_5class_calibrator(val_r, c_reg=cal_c_reg)
+    if cal_clf is not None and rows_out:
+        pred_cal_all = cal_clf.predict(_build_indian_adapter_features(rows_out))
+        for r, yp_c in zip(rows_out, pred_cal_all):
+            r["pred_state_idx_cal"] = int(yp_c)
+    else:
+        for r in rows_out:
+            r["pred_state_idx_cal"] = int(r["pred_state_idx"])
 
     for r in rows_out:
         r["pred_arousal_cal"] = round(float(np.clip(aa * r["pred_arousal_raw"] + ab, -1.0, 1.0)), 4)
@@ -413,6 +479,7 @@ def ingest_and_evaluate_indian(
         "pred_arousal_cal",
         "pred_valence_cal",
         "pred_state_idx",
+        "pred_state_idx_cal",
         "pred_distress_bin",
         *[f"p_{STATE_NAMES[i]}" for i in range(5)],
     ]
@@ -430,6 +497,50 @@ def ingest_and_evaluate_indian(
         "valence_slope": round(va, 4),
         "valence_intercept": round(vb, 4),
     }
+    if cal_clf is not None and te_r:
+        yt_te_h = np.array([int(r["human_state_idx"]) for r in te_r], dtype=np.int64)
+        yp_te_cal = np.array([int(r["pred_state_idx_cal"]) for r in te_r], dtype=np.int64)
+        spks_te = np.array([r["speaker_token"] for r in te_r])
+        uar_cal, per_cal = unweighted_average_recall(yt_te_h, yp_te_cal, n_classes=5)
+        _, lo_cal, hi_cal = speaker_bootstrap_ci(
+            yt_te_h,
+            yp_te_cal,
+            spks_te,
+            lambda a, b: unweighted_average_recall(a, b, n_classes=5)[0],
+            n_boot=1000,
+        )
+        no_tie_te = [r for r in te_r if r["consensus_type"] != "tie_3way"]
+        if no_tie_te:
+            uar_cal_no_tie, _ = unweighted_average_recall(
+                np.array([int(r["human_state_idx"]) for r in no_tie_te], dtype=np.int64),
+                np.array([int(r["pred_state_idx_cal"]) for r in no_tie_te], dtype=np.int64),
+                n_classes=5,
+            )
+        else:
+            uar_cal_no_tie = uar_cal
+
+        dom_cal_block: dict = {
+            "val_speakers": list(val_speakers),
+            "fit_target": "human_state_idx",
+            "c_reg": cal_c_reg,
+            "n_val_clips": len(val_r),
+            "n_test_clips": len(te_r),
+            "uar_5class": round(uar_cal, 4),
+            "uar_5class_no_ties": round(uar_cal_no_tie, 4),
+            "uar_speaker_ci95": [round(lo_cal, 4), round(hi_cal, 4)],
+            "per_class_recall": {STATE_NAMES[k]: round(v, 4) for k, v in per_cal.items()},
+        }
+        el_te = [r for r in te_r if r["elicited_state"] in STATE_TO_IDX]
+        if el_te:
+            yt_te_el = np.array([STATE_TO_IDX[r["elicited_state"]] for r in el_te], dtype=np.int64)
+            yp_te_el_cal = np.array([int(r["pred_state_idx_cal"]) for r in el_te], dtype=np.int64)
+            el_uar_cal, el_per_cal = unweighted_average_recall(yt_te_el, yp_te_el_cal, n_classes=5)
+            dom_cal_block["elicited_uar_5class"] = round(el_uar_cal, 4)
+            dom_cal_block["elicited_per_class_recall"] = {
+                STATE_NAMES[k]: round(v, 4) for k, v in el_per_cal.items()
+            }
+        held_metrics["domain_calibrated_5class_metrics"] = dom_cal_block
+
     all_metrics = _summarize_subset_metrics(rows_out, deployed_tau=deployed_tau)
 
     el_valid = [r for r in rows_out if r["elicited_state"] in STATE_TO_IDX]
@@ -440,6 +551,9 @@ def ingest_and_evaluate_indian(
         hum_vs_el_uar_v, hum_vs_el_per_d = unweighted_average_recall(y_el, y_hm, n_classes=5)
         hum_vs_el_uar = round(hum_vs_el_uar_v, 4)
         hum_vs_el_per = {STATE_NAMES[k]: round(v, 4) for k, v in hum_vs_el_per_d.items()}
+        el_ovr_auroc, el_sc_arousal_auroc = _compute_ovr_auroc_bundle(el_valid, y_el)
+        all_metrics["elicited_per_class_ovr_auroc"] = el_ovr_auroc
+        all_metrics["elicited_stressed_vs_calm_arousal_auroc"] = el_sc_arousal_auroc
     else:
         hum_vs_el_acc = None
         hum_vs_el_uar = None

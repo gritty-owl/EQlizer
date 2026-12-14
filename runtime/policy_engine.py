@@ -84,6 +84,14 @@ class GateConfig:
     t_angry: float = 0.45
     t_stressed: float = 0.45
     t_resigned: float = 0.45
+    hardship_quad_arousal_thr: float = 0.10
+    hardship_quad_valence_thr: float = -0.20
+    hardship_quad_min_p_resigned: float = 0.08
+    hardship_quad_streak_req: int = 2
+    stressed_quad_arousal_thr: float = 0.35
+    stressed_quad_valence_thr: float = 0.05
+    stressed_quad_min_p_stressed: float = 0.15
+    stressed_quad_streak_req: int = 2
     deescalation_max_windows: int = 25
     deescalation_arousal_drop: float = 0.10
     pause_clarify_thr: float = 0.45
@@ -102,6 +110,8 @@ class GateConfig:
             (self.n_window, "n_window"),
             (self.hi_streak_req, "hi_streak_req"),
             (self.quad_streak_req, "quad_streak_req"),
+            (self.hardship_quad_streak_req, "hardship_quad_streak_req"),
+            (self.stressed_quad_streak_req, "stressed_quad_streak_req"),
             (self.max_abstain_streak, "max_abstain_streak"),
             (self.deescalation_max_windows, "deescalation_max_windows"),
             (self.silence_decay_windows, "silence_decay_windows"),
@@ -118,6 +128,8 @@ class GateConfig:
 
         for val, name in (
             (self.quad_min_p_distress, "quad_min_p_distress"),
+            (self.hardship_quad_min_p_resigned, "hardship_quad_min_p_resigned"),
+            (self.stressed_quad_min_p_stressed, "stressed_quad_min_p_stressed"),
             (self.entropy_abstain_floor, "entropy_abstain_floor"),
             (self.pause_clarify_thr, "pause_clarify_thr"),
         ):
@@ -136,6 +148,10 @@ class GateConfig:
             (self.valence_hi_arousal_thr, "valence_hi_arousal_thr"),
             (self.arousal_hi_thr, "arousal_hi_thr"),
             (self.quiet_distress_valence_thr, "quiet_distress_valence_thr"),
+            (self.hardship_quad_arousal_thr, "hardship_quad_arousal_thr"),
+            (self.hardship_quad_valence_thr, "hardship_quad_valence_thr"),
+            (self.stressed_quad_arousal_thr, "stressed_quad_arousal_thr"),
+            (self.stressed_quad_valence_thr, "stressed_quad_valence_thr"),
         ):
             _check_finite_range(val, name, -1.0, 1.0, low_inclusive=True)
 
@@ -213,6 +229,8 @@ class SafetyGate:
         self._promo_cusum: float = 0.0
         self._silence_streak: int = 0
         self._promo_silence_streak: int = 0
+        self._hardship_quad_streak: int = 0
+        self._stressed_quad_streak: int = 0
 
     def _update_cusum(self, cur: float, p_dis: float) -> float:
         pc = min(max(p_dis, 1e-4), 1.0 - 1e-4)
@@ -308,6 +326,20 @@ class SafetyGate:
                 and obs.arousal >= self.cfg.arousal_hi_thr
             )
             or (obs.valence <= self.cfg.quiet_distress_valence_thr)
+        )
+
+    def _is_quad_stressed(self, obs: WindowObservation, p_stressed: float) -> bool:
+        return (
+            p_stressed >= self.cfg.stressed_quad_min_p_stressed
+            and obs.arousal >= self.cfg.stressed_quad_arousal_thr
+            and obs.valence <= self.cfg.stressed_quad_valence_thr
+        )
+
+    def _is_quad_hardship(self, obs: WindowObservation, p_resigned: float) -> bool:
+        return (
+            p_resigned >= self.cfg.hardship_quad_min_p_resigned
+            and obs.arousal <= self.cfg.hardship_quad_arousal_thr
+            and obs.valence <= self.cfg.hardship_quad_valence_thr
         )
 
     def _try_promote_to_distress(self, obs: WindowObservation, ctx: GateContext) -> GateDecision:
@@ -444,6 +476,8 @@ class SafetyGate:
                 self._cusum = 0.0
                 self._deesc_windows = 0
                 self._deesc_start_arousal = None
+                self._hardship_quad_streak = 0
+                self._stressed_quad_streak = 0
             return GateDecision(
                 action="continue",
                 reason_codes=("R-SILENCE-WAIT",),
@@ -478,6 +512,8 @@ class SafetyGate:
 
         if p_distressed >= self.cfg.tau_distress or is_quad_distress or cusum_cand:
             self._abstain_streak = 0
+            self._hardship_quad_streak = 0
+            self._stressed_quad_streak = 0
             self._hist.append(p_distressed)
             if p_distressed >= self.cfg.tau_hi:
                 self._hi_streak += 1
@@ -518,6 +554,8 @@ class SafetyGate:
                 self._hi_streak = 0
                 self._quad_streak = 0
                 self._cusum = 0.0
+                self._hardship_quad_streak = 0
+                self._stressed_quad_streak = 0
                 self._abstain_streak += 1
                 if self._abstain_streak >= self.cfg.max_abstain_streak:
                     self._latch("R-PERSISTENT-UNCERTAINTY", persist_account_lock=False)
@@ -539,7 +577,10 @@ class SafetyGate:
             self._quad_streak = 0
 
         # 8. Angry / Stressed routing BEFORE Resigned + M=25 voiced-window de-escalation loop
+        is_quad_stressed = self._is_quad_stressed(obs, p_stressed)
+        self._stressed_quad_streak = (self._stressed_quad_streak + 1) if is_quad_stressed else 0
         if p_angry >= self.cfg.t_angry or p_stressed >= self.cfg.t_stressed:
+            self._hardship_quad_streak = 0
             if self._deesc_start_arousal is None:
                 self._deesc_start_arousal = obs.arousal
                 self._deesc_windows = 1
@@ -570,8 +611,23 @@ class SafetyGate:
         self._deesc_windows = 0
         self._deesc_start_arousal = None
 
+        # 8b. Non-latching circumplex fallback for cross-lingual stressed/agitated speech (#D-17)
+        if self._stressed_quad_streak >= self.cfg.stressed_quad_streak_req:
+            self._hardship_quad_streak = 0
+            return GateDecision(
+                action="slow down and empathise",
+                reason_codes=("R-ELEVATED",),
+                latched_in_call=False,
+                account_locked_sqlite=False,
+                queue_tier="NONE",
+                uncertainty_badge=False,
+                deescalation_windows_active=0,
+            )
+
         # 9. Resigned routing with explicit policy-eligibility & DPD>threshold review guard
-        if p_resigned >= self.cfg.t_resigned:
+        is_quad_hardship = self._is_quad_hardship(obs, p_resigned)
+        self._hardship_quad_streak = (self._hardship_quad_streak + 1) if is_quad_hardship else 0
+        if p_resigned >= self.cfg.t_resigned or self._hardship_quad_streak >= self.cfg.hardship_quad_streak_req:
             spec = resolve_crm_spec("R-HARDSHIP", ctx, self._crm_cfg)
             return GateDecision(
                 action="offer a restructuring option",

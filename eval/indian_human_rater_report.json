@@ -133,12 +133,28 @@
       "resigned": 0.0,
       "distressed": 0.5667
     },
+    "per_class_ovr_auroc": {
+      "calm_cooperative": 0.8194,
+      "stressed": 0.7213,
+      "angry": 0.8821,
+      "resigned": 0.8784,
+      "distressed": 0.9027
+    },
+    "stressed_vs_calm_arousal_auroc": 0.8529,
     "binary_distress_n_pos": 30,
     "binary_distress_auroc": 0.9493,
     "binary_distress_pr_auc": 0.8311,
     "binary_distress_recall_at_tau": 0.5333,
     "binary_distress_clip_far_at_tau": 0.0254,
-    "deployed_tau": 0.55
+    "deployed_tau": 0.55,
+    "elicited_per_class_ovr_auroc": {
+      "calm_cooperative": 0.8152,
+      "stressed": 0.6098,
+      "angry": 0.8801,
+      "resigned": 0.8033,
+      "distressed": 0.8924
+    },
+    "elicited_stressed_vs_calm_arousal_auroc": 0.8304
   },
   "held_out_indian_metrics": {
     "n_clips": 104,
@@ -159,6 +175,14 @@
       "resigned": 0.0,
       "distressed": 0.7222
     },
+    "per_class_ovr_auroc": {
+      "calm_cooperative": 0.7861,
+      "stressed": 0.7195,
+      "angry": 0.8388,
+      "resigned": 0.8655,
+      "distressed": 0.8886
+    },
+    "stressed_vs_calm_arousal_auroc": 0.8296,
     "binary_distress_n_pos": 18,
     "binary_distress_auroc": 0.9557,
     "binary_distress_pr_auc": 0.8522,
@@ -174,6 +198,37 @@
       "arousal_intercept": -0.2739,
       "valence_slope": 0.5943,
       "valence_intercept": -0.2107
+    },
+    "domain_calibrated_5class_metrics": {
+      "val_speakers": [
+        "SPK_01",
+        "SPK_02"
+      ],
+      "fit_target": "human_state_idx",
+      "c_reg": 0.3,
+      "n_val_clips": 44,
+      "n_test_clips": 104,
+      "uar_5class": 0.5408,
+      "uar_5class_no_ties": 0.5569,
+      "uar_speaker_ci95": [
+        0.4547,
+        0.6223
+      ],
+      "per_class_recall": {
+        "calm_cooperative": 0.4524,
+        "stressed": 0.4737,
+        "angry": 0.5,
+        "resigned": 0.5556,
+        "distressed": 0.7222
+      },
+      "elicited_uar_5class": 0.5264,
+      "elicited_per_class_recall": {
+        "calm_cooperative": 0.5455,
+        "stressed": 0.55,
+        "angry": 0.45,
+        "resigned": 0.45,
+        "distressed": 0.6364
+      }
     }
   },
   "pass1_raw_audit": {

@@ -1,19 +1,21 @@
-"""Zero-Shot 20-60 s Realistic Breakdown Call Benchmark (`call_sim_v2`) for Frozen EQlizer v6.0.
+"""Zero-Shot 20-60 s Realistic Breakdown Call Benchmark (`call_sim_v2`) for EQlizer Runtime.
 
-Does NOT modify `models/`, `runtime/`, or existing `eval/call_sim_results.json`.
-Evaluates frozen `v6.0` runtime stack on two external ungated datasets:
+Does NOT modify `models/` or existing `eval/call_sim_results.json`.
+Evaluates the promoted runtime stack on two external ungated datasets:
 - Track B (`Meta EARS` 20 unseen speakers): 100 positive (15-20 s calm -> 25-32 s sustained distress)
   + 100 negative (50-60 s calm / anger) single-speaker calls under 50/50 clean+noisy G.711 A-law.
-  Measures frozen v6.0 deployed metrics, window AUROC/PR-AUC, empirical speaker ICC `rho`, and
+  Measures deployed gate metrics, window AUROC/PR-AUC, empirical speaker ICC `rho`, and
   read-only `diagnostic_offline_only` headroom for `<=4.5%` FAR gating, CUSUM, and causal baseline.
 - Track C (`medkit/simsamu` MIT): all 61 native 8 kHz caller-only multi-minute emergency dispatch calls.
 """
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import time
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -36,6 +38,14 @@ DISTRESS_CYCLE = [
     "emo_pain_freeform",
     "emo_sadness_freeform",
 ]
+
+
+def _resolve_manifest_wav(root: Path, wav_path_str: str) -> Path:
+    p = Path(wav_path_str)
+    if p.exists():
+        return p
+    rel = root / wav_path_str
+    return rel
 
 
 def _load_wav_mono_8k(path: str | Path) -> np.ndarray:
@@ -144,7 +154,119 @@ def _sigmoid(x: float) -> float:
     return float(1.0 / (1.0 + np.exp(-min(max(x, -20.0), 20.0))))
 
 
-def run_ears_track(root: Path, stack) -> dict:
+_WORKER_STACK = None
+
+
+def _init_worker(models_dir_str: str, n_threads: int) -> None:
+    """Initialise a per-process runtime stack for ProcessPoolExecutor workers."""
+    global _WORKER_STACK
+    _WORKER_STACK = load_runtime_stack(Path(models_dir_str), n_threads=n_threads)
+
+
+def _run_ears_session(stack, item: tuple) -> dict:
+    """Stream one assembled EARS call at 1 Hz using a preloaded runtime stack."""
+    cid, call_type, spk, is_clean, primary_style, has_anger, onset_sec, pcm = item
+    store = DPDPAuditStore(":memory:")
+    ctx = GateContext(call_id=cid, borrower_token=spk)
+    sess = StreamingSession(
+        ctx=ctx,
+        audit_store=store,
+        predictor=stack.predictor,
+        egemaps_extractor=stack.egemaps_extractor,
+        normaliser_priors=stack.priors,
+        gate_cfg=stack.gate_cfg,
+        ema_alpha_distress=None,
+        apply_dsp=False,
+        skip_inference_after_terminal_latch=False,
+    )
+    try:
+        obs_seq = [sess.step_1s(pcm[s * SR_8K : (s + 1) * SR_8K]).observation for s in range(len(pcm) // SR_8K)]
+    finally:
+        store.close()
+        sess.close()
+
+    return {
+        "call_id": cid,
+        "call_type": call_type,
+        "speaker_id": spk,
+        "is_clean": is_clean,
+        "distress_style": primary_style,
+        "has_anger": has_anger,
+        "onset_sec": onset_sec,
+        "duration_sec": round(len(pcm) / float(SR_8K), 2),
+        "obs_seq": obs_seq,
+    }
+
+
+def _stream_ears_call(item: tuple) -> dict:
+    """Top-level ProcessPoolExecutor entrypoint for EARS Track B streaming."""
+    return _run_ears_session(_WORKER_STACK, item)
+
+
+def _run_simsamu_session(stack, root: Path, row: dict) -> tuple[str, dict]:
+    """Stream one SIMSAMU 8 kHz call at 1 Hz and collect per-reason latch flags."""
+    pcm = _load_wav_mono_8k(_resolve_manifest_wav(root, row["wav_path"]))
+    store = DPDPAuditStore(":memory:")
+    ctx = GateContext(call_id=f"SIMSAMU-{row['dialogue']}", borrower_token=row["caller_spk_id"])
+    sess = StreamingSession(
+        ctx=ctx,
+        audit_store=store,
+        predictor=stack.predictor,
+        egemaps_extractor=stack.egemaps_extractor,
+        normaliser_priors=stack.priors,
+        gate_cfg=stack.gate_cfg,
+        apply_dsp=True,
+        skip_inference_after_terminal_latch=False,
+    )
+    probs_v: list[float] = []
+    latched_dis = False
+    latched_any = False
+    latched_unc = False
+    latched_deesc = False
+    latched_corrupt = False
+    try:
+        for s in range(len(pcm) // SR_8K):
+            out = sess.step_1s(pcm[s * SR_8K : (s + 1) * SR_8K])
+            if out.observation.voiced_ratio >= 0.15 and out.observation.distress_prob is not None:
+                probs_v.append(float(out.observation.distress_prob))
+            if out.decision.latched_in_call:
+                latched_any = True
+                if "R-DISTRESS" in out.decision.reason_codes:
+                    latched_dis = True
+                elif "R-PERSISTENT-UNCERTAINTY" in out.decision.reason_codes:
+                    latched_unc = True
+                elif "R-DEESCALATION-FAILED" in out.decision.reason_codes:
+                    latched_deesc = True
+                elif "R-CORRUPT-STATE" in out.decision.reason_codes:
+                    latched_corrupt = True
+    finally:
+        store.close()
+        sess.close()
+
+    return (
+        row["role"],
+        {
+            "dialogue": row["dialogue"],
+            "caller_duration_sec": float(row["caller_duration_sec"]),
+            "latched_dis": latched_dis,
+            "latched_any": latched_any,
+            "latched_unc": latched_unc,
+            "latched_deesc": latched_deesc,
+            "latched_corrupt": latched_corrupt,
+            "mean_p": float(np.mean(probs_v)) if probs_v else 0.0,
+            "p90_p": float(np.quantile(probs_v, 0.90)) if probs_v else 0.0,
+            "max_p": float(np.max(probs_v)) if probs_v else 0.0,
+        },
+    )
+
+
+def _stream_simsamu_call(item: tuple[str, dict]) -> tuple[str, dict]:
+    """Top-level ProcessPoolExecutor entrypoint for SIMSAMU Track C streaming."""
+    root_str, row = item
+    return _run_simsamu_session(_WORKER_STACK, Path(root_str), row)
+
+
+def run_ears_track(root: Path, stack, workers: int = 1) -> dict:
     man_p = root / "data" / "processed" / "manifest_ears_eval.csv"
     with man_p.open("r", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
@@ -159,7 +281,7 @@ def run_ears_track(root: Path, stack) -> dict:
         if (d["emo_neutral_freeform"] or d["freeform_speech"])
         and any(d[s] for s in DISTRESS_CYCLE)
     )
-    print(f"Track B (Meta EARS): {len(speakers)} unseen speakers eligible. Streaming 200 50-60s calls...")
+    print(f"Track B (Meta EARS): {len(speakers)} unseen speakers eligible. Streaming 200 50-60s calls...", flush=True)
     rng = np.random.default_rng(2026)
     fade_ms = 150.0
     fade_n = int(SR_8K * fade_ms / 1000.0)
@@ -168,9 +290,10 @@ def run_ears_track(root: Path, stack) -> dict:
     # Cache raw decoded wavs in RAM (~150 MB) to make assembly instant
     wav_cache: dict[str, np.ndarray] = {}
     for r in rows:
-        wav_cache[r["wav_path"]] = _load_wav_mono_8k(r["wav_path"])
+        wav_cache[r["wav_path"]] = _load_wav_mono_8k(_resolve_manifest_wav(root, r["wav_path"]))
 
     traces: list[dict] = []
+    assembled_calls: list[tuple] = []
     t0 = time.perf_counter()
     for call_type in ("non_distress", "distress"):
         for c_idx in range(n_calls_per_class):
@@ -233,44 +356,32 @@ def run_ears_track(root: Path, stack) -> dict:
                         w_c = crossfade_concat([w_c, w_c2], fade_ms=fade_ms, sr=SR_8K)[: int(54.0 * SR_8K)]
                     pcm = degrade_pstn_mix_8k(w_c, is_clean=is_clean, rng=rng)
 
-            store = DPDPAuditStore(":memory:")
             cid = f"EARS-{call_type}-{c_idx}"
-            ctx = GateContext(call_id=cid, borrower_token=spk)
-            sess = StreamingSession(
-                ctx=ctx,
-                audit_store=store,
-                predictor=stack.predictor,
-                egemaps_extractor=stack.egemaps_extractor,
-                normaliser_priors=stack.priors,
-                gate_cfg=stack.gate_cfg,
-                ema_alpha_distress=None,
-                apply_dsp=False,
-                skip_inference_after_terminal_latch=False,
-            )
-            obs_seq = [sess.step_1s(pcm[s * SR_8K : (s + 1) * SR_8K]).observation for s in range(len(pcm) // SR_8K)]
-            store.close()
-            sess.close()
-
-            traces.append(
-                {
-                    "call_id": cid,
-                    "call_type": call_type,
-                    "speaker_id": spk,
-                    "is_clean": is_clean,
-                    "distress_style": primary_style,
-                    "has_anger": has_anger,
-                    "onset_sec": onset_sec,
-                    "duration_sec": round(len(pcm) / float(SR_8K), 2),
-                    "obs_seq": obs_seq,
-                }
-            )
-            done = len(traces)
-            if done % 25 == 0:
-                print(f"  Streamed {done}/{2 * n_calls_per_class} EARS calls ({time.perf_counter() - t0:.1f}s)...")
+            item = (cid, call_type, spk, is_clean, primary_style, has_anger, onset_sec, pcm)
+            if workers > 1:
+                assembled_calls.append(item)
+            else:
+                traces.append(_run_ears_session(stack, item))
+                done = len(traces)
+                if done % 25 == 0:
+                    print(f"  Streamed {done}/{2 * n_calls_per_class} EARS calls ({time.perf_counter() - t0:.1f}s)...", flush=True)
 
     del wav_cache
 
-    # A. Frozen v6.0 operating point metrics
+    if workers > 1:
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_worker,
+            initargs=(str(root / "models"), 2),
+        ) as executor:
+            for tr in executor.map(_stream_ears_call, assembled_calls):
+                traces.append(tr)
+                done = len(traces)
+                if done % 25 == 0:
+                    print(f"  Streamed {done}/{2 * n_calls_per_class} EARS calls ({time.perf_counter() - t0:.1f}s)...", flush=True)
+        del assembled_calls
+
+    # A. Promoted operating point metrics
     deployed_res = _eval_gate_on_traces(traces, stack.gate_cfg, use_adjusted=False)
 
     # B. Window-level AUROC / PR-AUC & Empirical Speaker ICC rho on non-distress voiced windows
@@ -417,68 +528,31 @@ def run_ears_track(root: Path, stack) -> dict:
     }
 
 
-def run_simsamu_track(root: Path, stack) -> dict:
+def run_simsamu_track(root: Path, stack, workers: int = 1) -> dict:
     man_p = root / "data" / "processed" / "manifest_simsamu.csv"
     with man_p.open("r", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
 
-    print(f"\nTrack C (SIMSAMU Native 8 kHz): Streaming all {len(rows)} caller-only multi-minute calls...")
+    print(f"\nTrack C (SIMSAMU Native 8 kHz): Streaming all {len(rows)} caller-only multi-minute calls...", flush=True)
     t0 = time.perf_counter()
     by_role: dict[str, list[dict]] = defaultdict(list)
 
-    for idx, r in enumerate(rows):
-        pcm = _load_wav_mono_8k(r["wav_path"])
-        store = DPDPAuditStore(":memory:")
-        ctx = GateContext(call_id=f"SIMSAMU-{r['dialogue']}", borrower_token=r["caller_spk_id"])
-        sess = StreamingSession(
-            ctx=ctx,
-            audit_store=store,
-            predictor=stack.predictor,
-            egemaps_extractor=stack.egemaps_extractor,
-            normaliser_priors=stack.priors,
-            gate_cfg=stack.gate_cfg,
-            apply_dsp=True,
-            skip_inference_after_terminal_latch=False,
-        )
-        probs_v: list[float] = []
-        latched_dis = False
-        latched_any = False
-        latched_unc = False
-        latched_deesc = False
-        latched_corrupt = False
-        for s in range(len(pcm) // SR_8K):
-            out = sess.step_1s(pcm[s * SR_8K : (s + 1) * SR_8K])
-            if out.observation.voiced_ratio >= 0.15 and out.observation.distress_prob is not None:
-                probs_v.append(float(out.observation.distress_prob))
-            if out.decision.latched_in_call:
-                latched_any = True
-                if "R-DISTRESS" in out.decision.reason_codes:
-                    latched_dis = True
-                elif "R-PERSISTENT-UNCERTAINTY" in out.decision.reason_codes:
-                    latched_unc = True
-                elif "R-DEESCALATION-FAILED" in out.decision.reason_codes:
-                    latched_deesc = True
-                elif "R-CORRUPT-STATE" in out.decision.reason_codes:
-                    latched_corrupt = True
-        store.close()
-        sess.close()
-
-        by_role[r["role"]].append(
-            {
-                "dialogue": r["dialogue"],
-                "caller_duration_sec": float(r["caller_duration_sec"]),
-                "latched_dis": latched_dis,
-                "latched_any": latched_any,
-                "latched_unc": latched_unc,
-                "latched_deesc": latched_deesc,
-                "latched_corrupt": latched_corrupt,
-                "mean_p": float(np.mean(probs_v)) if probs_v else 0.0,
-                "p90_p": float(np.quantile(probs_v, 0.90)) if probs_v else 0.0,
-                "max_p": float(np.max(probs_v)) if probs_v else 0.0,
-            }
-        )
-        if (idx + 1) % 15 == 0:
-            print(f"  Streamed {idx + 1}/{len(rows)} SIMSAMU calls ({time.perf_counter() - t0:.1f}s)...")
+    if workers > 1:
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_worker,
+            initargs=(str(root / "models"), 2),
+        ) as executor:
+            for idx, (role, entry) in enumerate(executor.map(_stream_simsamu_call, [(str(root), r) for r in rows])):
+                by_role[role].append(entry)
+                if (idx + 1) % 15 == 0:
+                    print(f"  Streamed {idx + 1}/{len(rows)} SIMSAMU calls ({time.perf_counter() - t0:.1f}s)...", flush=True)
+    else:
+        for idx, r in enumerate(rows):
+            role, entry = _run_simsamu_session(stack, root, r)
+            by_role[role].append(entry)
+            if (idx + 1) % 15 == 0:
+                print(f"  Streamed {idx + 1}/{len(rows)} SIMSAMU calls ({time.perf_counter() - t0:.1f}s)...", flush=True)
 
     role_summary = {}
     for role, items in sorted(by_role.items()):
@@ -523,11 +597,30 @@ def run_simsamu_track(root: Path, stack) -> dict:
     }
 
 
-def main() -> None:
-    root = Path(__file__).resolve().parents[1]
+def run_call_sim_v2(root: Path, workers: int = 1) -> dict | None:
+    """Run External Meta EARS + SIMSAMU call_sim_v2 benchmark when manifests & WAVs are mounted."""
+    ears_man = root / "data" / "processed" / "manifest_ears_eval.csv"
+    sim_man = root / "data" / "processed" / "manifest_simsamu.csv"
+    if not ears_man.exists() or not sim_man.exists():
+        print("Skipping call_sim_v2_results.json (external EARS/SIMSAMU manifests not present).")
+        return None
+    with ears_man.open("r", encoding="utf-8") as f:
+        e_first = next(csv.DictReader(f), None)
+    with sim_man.open("r", encoding="utf-8") as f:
+        s_first = next(csv.DictReader(f), None)
+    if not e_first or not s_first:
+        print("Skipping call_sim_v2_results.json (empty EARS/SIMSAMU manifest).")
+        return None
+    if not _resolve_manifest_wav(root, e_first["wav_path"]).exists() or not _resolve_manifest_wav(root, s_first["wav_path"]).exists():
+        print("Skipping call_sim_v2_results.json (external EARS/SIMSAMU WAV audio not mounted locally).")
+        return None
+
     stack = load_runtime_stack(root / "models", n_threads=2)
-    ears_res = run_ears_track(root, stack)
-    simsamu_res = run_simsamu_track(root, stack)
+    try:
+        ears_res = run_ears_track(root, stack, workers=workers)
+        simsamu_res = run_simsamu_track(root, stack, workers=workers)
+    finally:
+        stack.predictor.close()
 
     out = {
         "model_version": stack.model_version,
@@ -538,6 +631,14 @@ def main() -> None:
     out_p.write_text(json.dumps(out, indent=2), encoding="utf-8")
     print("\n=== CALL_SIM_V2 COMPLETE ===")
     print(json.dumps(out, indent=2))
+    return out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="EQlizer realistic 20-106s EARS + SIMSAMU benchmark")
+    parser.add_argument("--workers", type=int, default=1, help="Number of worker processes (default: 1)")
+    args = parser.parse_args()
+    run_call_sim_v2(Path(__file__).resolve().parents[1], workers=max(1, int(args.workers)))
 
 
 if __name__ == "__main__":

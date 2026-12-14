@@ -99,3 +99,81 @@ def test_p0_stage1_calibration_no_unreachable_code_and_aligned_degrade() -> None
     w8_b, w16_b = degrade_g711_alaw_50_50(pcm, is_clean=False, rng=np.random.default_rng(99))
     assert w8_a.shape == (20_000,) and w16_a.shape == (40_000,)
     assert np.array_equal(w8_a, w8_b) and np.array_equal(w16_a, w16_b)
+
+
+def test_reproduce_all_wires_dual_branch_n100_v2_and_clear_ccc_distinction(tmp_path: Path) -> None:
+    """Verify full reproduction wiring, live ensemble_config sync, and clear Proxy vs Human CCC labeling."""
+    import json
+    from eval.call_sim_v2 import run_call_sim_v2
+    from eval.eval_dual_branch import _hi_4class_uar
+    from eval.reproduce_all import generate_results_summary_table
+
+    root = Path(__file__).resolve().parents[1]
+    repro_src = (root / "eval" / "reproduce_all.py").read_text(encoding="utf-8")
+    assert "evaluate_dual_branch_results" in repro_src
+    assert "call_sim_results_100.json" in repro_src
+    assert "run_call_sim_v2" in repro_src
+
+    # Main results table must explicitly distinguish formulaic EN proxy vs human-rated Indian GT inside rows 1a/1b
+    table_txt = (root / "report" / "results_summary_table.md").read_text(encoding="utf-8")
+    row_1a = next(ln for ln in table_txt.splitlines() if ln.startswith("| 1a |"))
+    row_1b = next(ln for ln in table_txt.splitlines() if ln.startswith("| 1b |"))
+    for row in (row_1a, row_1b):
+        assert "proxy" in row.lower() and "indian" in row.lower() and "human" in row.lower()
+
+    # Check dual_branch_results.json ensemble_config agrees with live models/ensemble_config.json when present
+    db_p = root / "eval" / "dual_branch_results.json"
+    cfg_p = root / "models" / "ensemble_config.json"
+    if db_p.exists() and cfg_p.exists():
+        db_c = json.loads(db_p.read_text(encoding="utf-8"))["ensemble_config"]
+        live_c = json.loads(cfg_p.read_text(encoding="utf-8"))
+        assert db_c["causal_baseline_rho"] == live_c["causal_baseline_rho"]
+        assert db_c["gate_operating_point"]["tau_distress"] == live_c["gate_operating_point"]["tau_distress"]
+
+    # run_call_sim_v2 returns None gracefully on a clean root without external manifests
+    assert run_call_sim_v2(tmp_path) is None
+    # Verify _hi_4class_uar merges resigned+distressed into distress slot cleanly
+    p5 = np.array([[0.9, 0.0, 0.0, 0.0, 0.1], [0.0, 0.0, 0.9, 0.0, 0.1], [0.0, 0.9, 0.0, 0.0, 0.1], [0.0, 0.0, 0.0, 0.8, 0.1]], dtype=np.float32)
+    y_gt = np.array([0, 2, 1, 4], dtype=np.int64)
+    assert _hi_4class_uar(p5, y_gt) == 1.0
+
+    # generate_results_summary_table helper executes cleanly via current repo eval JSONs
+    out_md = generate_results_summary_table(root)
+    assert out_md.exists()
+
+
+def test_call_sim_v2_results_matches_current_schema() -> None:
+    """Ensure call_sim_v2_results.json reflects runtime causal-baseline flags and per-role latch breakdowns."""
+    import json
+
+    root = Path(__file__).resolve().parents[1]
+    v2_p = root / "eval" / "call_sim_v2_results.json"
+    cfg_p = root / "models" / "ensemble_config.json"
+    if not v2_p.exists():
+        return
+    v2 = json.loads(v2_p.read_text(encoding="utf-8"))
+    diag = (v2.get("ears_track_b_50_60s") or {}).get("diagnostic_offline_only") or {}
+    assert "causal_baseline_already_applied_in_runtime" in diag
+    if cfg_p.exists():
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+        expected_cb = bool(float(cfg.get("causal_baseline_rho", 0.0)) > 0.0)
+        assert diag["causal_baseline_already_applied_in_runtime"] is expected_cb
+    if diag["causal_baseline_already_applied_in_runtime"]:
+        assert not any(k.startswith("stateless_") for k in diag)
+        assert "gated_eb_causal_baseline_classic_far_le_4_5pct" in diag
+        assert "gated_eb_causal_baseline_classic_far_le_10pct" in diag
+
+    by_role = (v2.get("simsamu_track_c_native_8k") or {}).get("by_role") or {}
+    assert by_role
+    req_keys = (
+        "latched_distress_rate",
+        "latched_any_rate",
+        "latched_uncertainty_rate",
+        "latched_deescalation_rate",
+        "latched_corrupt_rate",
+    )
+    for role_name, role_stats in by_role.items():
+        for k in req_keys:
+            assert k in role_stats, (role_name, k)
+        assert 0.0 <= role_stats["latched_distress_rate"] <= role_stats["latched_any_rate"] <= 1.0
+        assert 0.0 <= role_stats["latched_uncertainty_rate"] <= role_stats["latched_any_rate"] <= 1.0

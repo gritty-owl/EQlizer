@@ -1,6 +1,7 @@
 {
   "stage": "stage_d_v7.0_ssl6l_hybrid",
-  "n_train": 20538,
+  "branch_noise_alignment": "shared_waveform_aligned",
+  "n_train": 7566,
   "n_val": 1580,
   "n_test": 1937,
   "n_test_en": 1217,
@@ -50,17 +51,17 @@
     "stage1_calibrated_max_norm_entropy": 0.94,
     "stage1_calibrated_entropy_abstain_floor": 0.03,
     "ema_alpha_distress": 0.65,
-    "causal_baseline_rho": 0.0,
+    "causal_baseline_rho": 0.28,
     "causal_baseline_mu_pop": -4.2089,
     "causal_baseline_gate_p": 0.25,
     "causal_baseline_clip": 0.8,
     "gate_operating_point": {
-      "tau_distress": 0.3,
-      "tau_hi": 0.65,
+      "tau_distress": 0.55,
+      "tau_hi": 0.95,
       "k_hits": 5,
       "n_window": 7,
-      "quad_min_p_distress": 0.3,
-      "max_norm_entropy": 0.93,
+      "quad_min_p_distress": 0.55,
+      "max_norm_entropy": 0.94,
       "entropy_abstain_floor": 0.03,
       "cusum_threshold": 0.0,
       "cusum_drift": 0.35,
@@ -70,30 +71,30 @@
   "baseline_logreg_en_uar_cold": 0.4928,
   "baseline_logreg_en_uar_traj": 0.4871,
   "dual_branch_metrics": {
-    "arousal_ccc": 0.7348,
-    "valence_ccc": 0.6832,
-    "uar_5class": 0.5483,
-    "uar_5class_traj": 0.547,
+    "arousal_ccc": 0.7339,
+    "valence_ccc": 0.6826,
+    "uar_5class": 0.545,
+    "uar_5class_traj": 0.5451,
     "uar_speaker_ci95": [
-      0.4579,
-      0.6134
+      0.4534,
+      0.6104
     ],
-    "binary_distress_pr_auc": 0.5459,
-    "binary_distress_auroc": 0.8766,
+    "binary_distress_pr_auc": 0.5468,
+    "binary_distress_auroc": 0.8764,
     "per_class_recall": {
-      "0": 0.8181,
-      "1": 0.6194,
-      "2": 0.6697,
-      "3": 0.3548,
-      "4": 0.2793
+      "0": 0.8236,
+      "1": 0.597,
+      "2": 0.6561,
+      "3": 0.3871,
+      "4": 0.2613
     },
-    "distressed_recall_cls4": 0.2793
+    "distressed_recall_cls4": 0.2613
   },
   "iitkgp_hi_test": {
-    "uar_4class_leakfree": 0.5531,
-    "binary_distress_auroc": 0.9273,
-    "binary_distress_pr_auc": 0.7901,
-    "sad_vs_neutral_auroc": 0.8507,
+    "uar_4class_leakfree": 0.5542,
+    "binary_distress_auroc": 0.926,
+    "binary_distress_pr_auc": 0.79,
+    "sad_vs_neutral_auroc": 0.85,
     "neutral_to_distressed_rate": 0.0833,
     "neutral_to_calm_rate": 0.9083,
     "neutral_to_angry_rate": 0.0083

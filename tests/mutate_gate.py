@@ -159,6 +159,7 @@ def _run_fast_suite(policy_mod: types.ModuleType) -> None:
         tsf.test_cusum_sequential_distress_detection()
         tsf.test_gate_config_full_bounds_validation()
         tsf.test_silence_streak_decay_and_wrapper_uncertainty_badge()
+        tsf.test_circumplex_hardship_and_stressed_quadrants()
     finally:
         tsf.SafetyGate = orig_sg
         tsf.GateConfig = orig_gc

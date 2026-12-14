@@ -63,7 +63,7 @@ def build_crm_architecture_figure(out_png: Path) -> None:
             "#fff5f5",
             "#c53030",
             "3. SafetyGate v7.0\n(Lean Kernel)",
-            "• 137/137 (100%) mutants\n• Consent / Calling hours\n• Stage-1: ent>0.94 & p>=0.03\n• Classic 5-of-7 @ tau=0.55\n• Issue 2: 1-time Unc->Dis\n• Zero reset()/unlatch()",
+            "• 168/168 (100%) mutants\n• Consent / Calling hours\n• Stage-1: ent>0.94 & p>=0.03\n• Classic 5-of-7 @ tau=0.55\n• Circumplex R-HARDSHIP/ELEV\n• Promo Unc/Deesc; no reset()",
         ),
         (
             62.5,
@@ -73,7 +73,7 @@ def build_crm_architecture_figure(out_png: Path) -> None:
             "#fefcbf",
             "#b7791f",
             "4. crm_policy.py\n(Resolve Once)",
-            "• eqlizer-crm-policy-v1.0\n• Configurable NBFC\n  DPD Bands:\n  0–79 / 80–88 /\n  89–90 / ≥91 days\n• Freezes call_id+token",
+            "• eqlizer-crm-policy-v1.0\n• 43/43 (100%) mutants\n• Configurable NBFC DPD:\n  0–79 / 80–88 / 89–90 / ≥91d\n• Freezes call_id+token+dpd\n• Outbox relay (worker.py)",
         ),
         (
             82.5,
@@ -243,10 +243,12 @@ def build_roi_and_bootstrap_figure(root: Path, out_png: Path) -> None:
         ax2.annotate(
             f"Full & Exposure FAR\n({exp_far:.2%}, +₹{exp_y:.1f}k)",
             xy=(exp_far * 100.0, exp_y),
-            xytext=(exp_far * 100.0 + 2.2, exp_y + 38),
+            xytext=(5.8, exp_y - 12.0),
             fontsize=7.3,
             arrowprops=dict(arrowstyle="->", color="#2f855a", lw=1.0),
         )
+        ymin, ymax = ax2.get_ylim()
+        ax2.set_ylim(ymin, max(ymax, exp_y + 42.0))
     else:
         ax2.scatter([exp_far * 100.0], [exp_y], color="#2f855a", s=55, zorder=5)
         ax2.scatter([full_far * 100.0], [full_y], color="#d69e2e", s=55, zorder=5)
@@ -279,7 +281,13 @@ def build_roi_and_bootstrap_figure(root: Path, out_png: Path) -> None:
 
 
 def build_v70_progression_figure(root: Path, out_png: Path) -> None:
+    v5_dir = root / "models_v5_2_backup" / "eval_snapshot"
     v6_dir = root / "models_v6_0_backup" / "eval_v6_0"
+    if not (v5_dir.exists() and v6_dir.exists()):
+        if out_png.exists():
+            print(f"Skipping v70_benchmark_progression.png regeneration (backup dirs absent); keeping {out_png}")
+            return
+        raise FileNotFoundError(f"Missing backup eval directories: {v5_dir} and/or {v6_dir}")
     ev_dir = root / "eval"
     c2_v7 = json.loads((ev_dir / "call_sim_v2_results.json").read_text(encoding="utf-8"))
     db_v6 = json.loads((v6_dir / "dual_branch_results.json").read_text(encoding="utf-8")) if v6_dir.exists() else {}
@@ -336,7 +344,6 @@ def build_v70_progression_figure(root: Path, out_png: Path) -> None:
     ax1.legend(loc="upper right", fontsize=7.5)
 
     # Panel B: Core EN/HI/External Progression (v5.2 -> v6.0 -> v7.0)
-    v5_dir = root / "models_v5_2_backup" / "eval_snapshot"
     db_v5 = json.loads((v5_dir / "dual_branch_results.json").read_text(encoding="utf-8"))
     swp_v5 = json.loads((v5_dir / "operating_point_sweep.json").read_text(encoding="utf-8"))
     st_v5 = json.loads((v5_dir / "stage_c_external_eval.json").read_text(encoding="utf-8"))

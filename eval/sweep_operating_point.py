@@ -472,6 +472,11 @@ def run_operating_point_sweep(root: Path, max_far_cap: float = 0.10, write_confi
             "cusum_prior": float(best_cfg["cusum_prior"]),
         }
         cfg_path.write_text(json.dumps(ens_cfg, indent=2), encoding="utf-8")
+        db_json_p = root / "eval" / "dual_branch_results.json"
+        if db_json_p.exists():
+            db_doc = json.loads(db_json_p.read_text(encoding="utf-8"))
+            db_doc["ensemble_config"] = ens_cfg
+            db_json_p.write_text(json.dumps(db_doc, indent=2), encoding="utf-8")
 
     test_res = simulate_calls_and_eval(
         manifest,

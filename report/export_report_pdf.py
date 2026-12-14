@@ -16,6 +16,16 @@ EDGE_PATHS = (
 
 
 def _format_inline(text: str) -> str:
+    # Extract inline code spans first so bold/italic & LaTeX never split across code backticks
+    code_tokens: list[str] = []
+
+    def _stash_code(match: re.Match[str]) -> str:
+        idx = len(code_tokens)
+        code_tokens.append(f"<code>{html.escape(match.group(1))}</code>")
+        return f"\x00CODE{idx}\x00"
+
+    text = re.sub(r"`([^`]+)`", _stash_code, text)
+
     # Replace simple inline LaTeX markers used in prose with crisp Unicode equivalents
     latex_map = {
         r"$\Delta_{\max}$": "Δ_max",
@@ -32,17 +42,45 @@ def _format_inline(text: str) -> str:
     }
     for k, v in latex_map.items():
         text = text.replace(k, v)
+    # Also handle LaTeX commands inside compound $...$ or bare prose expressions
+    latex_regex_map = (
+        (r"\\ge\b", "≥"),
+        (r"\\le\b", "≤"),
+        (r"\\Delta_\{?\\max\}?", "Δ_max"),
+        (r"\\Delta\b", "Δ"),
+        (r"\\rho\b", "ρ"),
+        (r"\\to\b", "→"),
+        (r"\\alpha\b", "α"),
+        (r"\\pm\b", "±"),
+        (r"\\approx\b", "≈"),
+    )
+    for pat, repl in latex_regex_map:
+        text = re.sub(pat, repl, text)
     # Strip any remaining single-$ inline math delimiters cleanly
     text = re.sub(r"\$([^$]+)\$", r"\1", text)
 
-    parts: list[str] = []
-    pos = 0
-    for m in re.finditer(r"`([^`]+)`", text):
-        parts.append(_format_plain(text[pos : m.start()]))
-        parts.append(f"<code>{html.escape(m.group(1))}</code>")
-        pos = m.end()
-    parts.append(_format_plain(text[pos:]))
-    return "".join(parts)
+    # Stash markdown links before bold/italic matching so **bold [link](url):** doesn't split across slices
+    link_tokens: list[str] = []
+
+    def _stash_link(match: re.Match[str]) -> str:
+        idx = len(link_tokens)
+        label_html = _format_plain_text(match.group(1))
+        url = match.group(2).strip()
+        if url.startswith(("http://", "https://")):
+            link_html = f'<a href="{html.escape(url, quote=True)}">{label_html}</a>'
+        else:
+            link_html = f"<code>{label_html}</code>"
+        link_tokens.append(link_html)
+        return f"\x00LINK{idx}\x00"
+
+    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", _stash_link, text)
+
+    rendered = _format_plain_text(text)
+    for idx, link_html in enumerate(link_tokens):
+        rendered = rendered.replace(f"\x00LINK{idx}\x00", link_html)
+    for idx, code_html in enumerate(code_tokens):
+        rendered = rendered.replace(f"\x00CODE{idx}\x00", code_html)
+    return rendered
 
 
 def _format_plain(text: str) -> str:
@@ -226,7 +264,7 @@ def markdown_to_html(md_text: str, base_dir: Path) -> str:
   ul, ol {{ margin: 2pt 0 4pt 14pt; padding: 0; }}
   li {{ margin: 1.5pt 0; }}
   hr {{ border: none; border-top: 0.7pt solid #cbd5e0; margin: 5pt 0; }}
-  blockquote {{ margin: 3pt 0; padding: 3pt 8pt; background: #f7fafc; border-left: 2.5pt solid #2b6cb0; font-size: 8.2pt; }}
+  blockquote {{ margin: 3pt 0; padding: 3pt 8pt; background: #f7fafc; border-left: 2.5pt solid #2b6cb0; font-size: 8.2pt; page-break-inside: avoid; }}
   code {{ font-family: Consolas, monospace; font-size: 7.7pt; background: #edf2f7; padding: 0.5pt 2.5pt; border-radius: 2pt; }}
   table {{ width: 100%; border-collapse: collapse; margin: 4pt 0 5pt 0; font-size: 7.7pt; page-break-inside: avoid; }}
   th, td {{ border: 0.5pt solid #cbd5e0; padding: 2.5pt 4pt; vertical-align: top; }}

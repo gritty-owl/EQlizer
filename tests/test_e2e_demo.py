@@ -95,7 +95,10 @@ def test_indian_ingestion_and_2speaker_affine_calibration(tmp_path: Path) -> Non
     assert rep["n_total_clips"] == 8
     assert rep["n_held_out_test"] == 4
     assert rep["krippendorff_alpha"]["state_5class"] >= 0.99
+    assert "per_class_ovr_auroc" in rep["held_out_indian_metrics"]
+    assert "domain_calibrated_5class_metrics" in rep["held_out_indian_metrics"]
     csv_txt = out_csv.read_text(encoding="utf-8")
+    assert "pred_state_idx_cal" in csv_txt
     assert "wav_path" not in csv_txt  # Privacy check: zero file paths or raw audio in committed CSV!
 
 
