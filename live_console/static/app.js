@@ -16,7 +16,7 @@
   let pttMode = false;
   let pttHeld = false;
   let isAgentSpeaking = false;
-  let isPlayingRecording = false;
+  let isPlayingClip = false;
   let agentMuted = false;
   let audioCtx = null;
   let micStream = null;
@@ -28,6 +28,9 @@
   let cachedSpeechVoice = null;
   let activeUtterance = null;
   let speakTimer = null;
+  let clipAudio = null;
+  let clipObjectUrl = null;
+  let pendingAgentReply = null;
   let pcmQueue = [];
   let hasVoicedEmotion = false;
   const TARGET_SR = 16000;
@@ -374,18 +377,40 @@
     return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
 
-  // Stop backup borrower audio immediately so it NEVER overlaps with AI agent voice
+  function restoreMicTrack() {
+    isPlayingClip = false;
+    if (!micStream) return;
+    micStream.getAudioTracks().forEach((t) => {
+      t.enabled = true;
+    });
+  }
+
+  function setMicTracksEnabled(enabled) {
+    if (!micStream) return;
+    micStream.getAudioTracks().forEach((t) => {
+      t.enabled = Boolean(enabled);
+    });
+  }
+
+  // Cleanly stop/release backup clip audio (only on new clip, endCall, or latch_reset)
   function stopRecordingPlayback() {
-    const player = $("recordingAudioPlayer");
-    if (player && !player.paused) {
-      player.pause();
-      player.currentTime = 0;
-    }
-    if (isPlayingRecording) {
-      isPlayingRecording = false;
-      if (callActive && !isAgentSpeaking) {
-        setLiveState(pttMode ? "Push-to-Talk Ready" : "Listening", "bg-emerald-400");
+    pendingAgentReply = null;
+    if (clipAudio) {
+      clipAudio.onended = null;
+      clipAudio.onerror = null;
+      if (!clipAudio.paused) {
+        clipAudio.pause();
       }
+      clipAudio = null;
+    }
+    if (clipObjectUrl) {
+      URL.revokeObjectURL(clipObjectUrl);
+      clipObjectUrl = null;
+    }
+    const wasPlaying = isPlayingClip;
+    restoreMicTrack();
+    if (wasPlaying && callActive && !isAgentSpeaking) {
+      setLiveState(pttMode ? "Push-to-Talk Ready" : "Listening", "bg-emerald-400");
     }
   }
 
@@ -505,7 +530,7 @@
   }
 
   function handleMicSamples(floatSamples, inputSr) {
-    if (!callActive || isAgentSpeaking || isPlayingRecording) return;
+    if (!callActive || isAgentSpeaking || isPlayingClip) return;
     if (pttMode && !pttHeld) return;
 
     const i16 = resampleTo16kInt16(floatSamples, inputSr);
@@ -533,7 +558,7 @@
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
       ctx.lineWidth = 1.5;
-      ctx.strokeStyle = isAgentSpeaking || isPlayingRecording
+      ctx.strokeStyle = isAgentSpeaking || isPlayingClip
         ? "#38bdf8"
         : (pttMode && !pttHeld ? "#3f3f46" : "#34d399");
       ctx.beginPath();
@@ -557,6 +582,9 @@
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
     });
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state !== "running") {
+      await audioCtx.resume();
+    }
     const source = audioCtx.createMediaStreamSource(micStream);
     analyserNode = audioCtx.createAnalyser();
     analyserNode.fftSize = 512;
@@ -643,14 +671,17 @@
         refreshAuditLog();
       } else if (msg.type === "recording_started") {
         hasVoicedEmotion = false;
-        const player = $("recordingAudioPlayer");
-        if (player && player.src) {
-          player.onplaying = () => {
-            setLiveState(`Playing ${msg.filename || "clip"}`, "bg-amber-400");
-            sendWsJson({ type: "recording_playing" });
-          };
-          player.play().catch(() => {
-            isPlayingRecording = false;
+        if (clipAudio) {
+          clipAudio.addEventListener(
+            "playing",
+            () => {
+              setLiveState(`Playing ${msg.filename || "clip"}`, "bg-amber-400");
+              sendWsJson({ type: "recording_playing" });
+            },
+            { once: true }
+          );
+          clipAudio.play().catch(() => {
+            restoreMicTrack();
             if (callActive && !isAgentSpeaking) setLiveState(pttMode ? "Push-to-Talk Ready" : "Listening", "bg-emerald-400");
             sendWsJson({ type: "recording_playing" });
           });
@@ -678,7 +709,6 @@
         refreshAuditLog();
         setLiveState(pttMode ? "Push-to-Talk Ready" : "Listening", "bg-emerald-400");
       } else if (msg.type === "agent_reply") {
-        stopRecordingPlayback();
         $("pillEngine").textContent = (msg.provider || "fallback").toUpperCase();
         $("pillTts").textContent = (msg.tts_engine || "piper").toUpperCase();
         $("pillTurnLatency").textContent = `${Math.round(msg.timings?.total_ms || 0)}ms`;
@@ -694,14 +724,24 @@
           interrupted: msg.interrupted_by_latch,
           lang: msg.lang,
         });
-        playAgentAudio(msg.audio_b64, msg.audio_mime, msg.reply, msg.lang);
+        if (isPlayingClip) {
+          pendingAgentReply = msg;
+        } else {
+          playAgentAudio(msg.audio_b64, msg.audio_mime, msg.reply, msg.lang);
+        }
       }
     };
   }
 
   async function startCall() {
+    restoreMicTrack();
     try {
       await startMicrophone();
+      if (audioCtx && audioCtx.state !== "running") {
+        await audioCtx.resume();
+      }
+      const micTrack = micStream?.getAudioTracks?.()[0];
+      console.log("[MIC] started", { state: audioCtx?.state, enabled: micTrack?.enabled, label: micTrack?.label });
     } catch (err) {
       console.warn("Mic unavailable:", err.message);
     }
@@ -716,6 +756,7 @@
 
   function endCall() {
     callActive = false;
+    restoreMicTrack();
     stopRecordingPlayback();
     stopAgentPlayback();
     stopMicrophone();
@@ -879,6 +920,7 @@
     if (!agentMuted) sendWsJson({ type: "force_turn_end" });
   };
   $("btnBargeIn").onclick = () => {
+    restoreMicTrack();
     stopAgentPlayback();
     sendWsJson({ type: "barge_in" });
     setLiveState("Listening (Barge-In)", "bg-emerald-400");
@@ -895,17 +937,59 @@
     const [source, filename] = val.split("|");
     if (!callActive) await startCall();
 
+    stopRecordingPlayback();
     stopAgentPlayback();
-    isPlayingRecording = true;
     setLiveState(`Loading ${filename}`, "bg-amber-400");
-    const player = $("recordingAudioPlayer");
-    player.src = `/api/recordings/${encodeURIComponent(source)}/${encodeURIComponent(filename)}`;
-    player.load();
-    player.onended = () => {
-      isPlayingRecording = false;
-      if (callActive && !isAgentSpeaking) setLiveState("Listening", "bg-emerald-400");
-    };
-    sendWsJson({ type: "play_recording", source, filename, realtime: true, wait_for_audio: true, enable_tts: true });
+
+    try {
+      const url = `/api/recordings/${encodeURIComponent(source)}/${encodeURIComponent(filename)}`;
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      clipObjectUrl = URL.createObjectURL(blob);
+      const audio = new Audio(clipObjectUrl);
+      audio.preload = "auto";
+      clipAudio = audio;
+
+      await new Promise((resolve) => {
+        if (audio.readyState >= 4) {
+          resolve();
+          return;
+        }
+        audio.addEventListener("canplaythrough", resolve, { once: true });
+        audio.addEventListener("error", resolve, { once: true });
+        audio.load();
+      });
+
+      const finishClip = () => {
+        restoreMicTrack();
+        if (clipObjectUrl) {
+          URL.revokeObjectURL(clipObjectUrl);
+          clipObjectUrl = null;
+        }
+        clipAudio = null;
+        const queued = pendingAgentReply;
+        pendingAgentReply = null;
+        if (queued && !agentMuted) {
+          playAgentAudio(queued.audio_b64, queued.audio_mime, queued.reply, queued.lang);
+        } else if (callActive && !isAgentSpeaking) {
+          setLiveState(pttMode ? "Push-to-Talk Ready" : "Listening", "bg-emerald-400");
+        }
+      };
+
+      audio.onended = finishClip;
+      audio.onerror = finishClip;
+      isPlayingClip = true;
+      setMicTracksEnabled(false);
+      sendWsJson({ type: "play_recording", source, filename, realtime: true, wait_for_audio: true, enable_tts: true });
+    } catch (err) {
+      console.warn("Clip preload failed:", err);
+      restoreMicTrack();
+      stopRecordingPlayback();
+      if (callActive && !isAgentSpeaking) {
+        setLiveState(pttMode ? "Push-to-Talk Ready" : "Listening", "bg-emerald-400");
+      }
+    }
   };
 
   $("inputUploadWav").onchange = async (ev) => {
