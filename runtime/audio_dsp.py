@@ -94,6 +94,8 @@ def sanitize_headroom_8k(
     x = np.asarray(pcm_8k, dtype=np.float32)
     if len(x) == 0:
         return x
+    if not np.all(np.isfinite(x)):
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     peak = float(np.max(np.abs(x)))
     if not math.isfinite(peak) or peak <= 1e-8:
         return x
@@ -121,10 +123,20 @@ class CausalTelephonyBandpass8k:
         self._zi = sig.sosfilt_zi(_SOS_TELEPHONY_8K).astype(np.float32) * 0.0
 
     def process(self, chunk_8k: np.ndarray) -> np.ndarray:
-        x = np.asarray(chunk_8k, dtype=np.float32).reshape(-1)
+        x = np.asarray(chunk_8k, dtype=np.float32)
+        if x.ndim == 2:
+            x = x[:, 0]
+        x = x.reshape(-1)
         if len(x) == 0:
             return x
+        if not np.all(np.isfinite(x)):
+            x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+        if not np.all(np.isfinite(self._zi)):
+            self.reset()
         y, self._zi = sig.sosfilt(_SOS_TELEPHONY_8K, x, zi=self._zi)
+        if not np.all(np.isfinite(y)):
+            self.reset()
+            y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
         return y.astype(np.float32)
 
 
@@ -213,16 +225,21 @@ class SobbingSafeVADTracker:
             self._initialized = True
 
         ratio = rms / max(self._noise_rms, 1e-5)
-        # Soft probability: voiced/breathy speech raises RMS above background without extreme pure white ZCR
-        speech_prob = 1.0 / (1.0 + np.exp(-2.2 * (np.log1p(np.maximum(ratio - 1.5, 0.0)) - 0.55)))
+        # Smooth symmetric log-ratio sigmoid centered at ratio ~= 2.233 (50% voiced crossover)
+        # so pure background (ratio <= 1.15) reaches speech_prob < 0.05 while sobbing/speech never enters bg_mask.
+        log_ratio = np.log(np.maximum(ratio, 1e-4))
+        speech_prob = 1.0 / (1.0 + np.exp(-4.5 * (log_ratio - 0.8035)))
         speech_prob = np.where((zcr > 0.45) & (ratio < 2.2), speech_prob * 0.25, speech_prob)
 
         # Update background noise floor STRICTLY on non-padded pure background frames (prob < 0.05),
-        # with modulation-guarded minimum-statistics upward recovery if channel noise floor rises.
+        # with asymmetric recovery so loud initial speech can decay downward cleanly to quiet pauses.
         bg_mask = (speech_prob < 0.05) & active_mask
         if np.any(bg_mask):
             bg_est = float(np.percentile(rms[bg_mask], 25))
-            self._noise_rms = float(max(0.92 * self._noise_rms + 0.08 * bg_est, 1e-5))
+            if bg_est < self._noise_rms:
+                self._noise_rms = float(max(0.65 * self._noise_rms + 0.35 * bg_est, 1e-5))
+            else:
+                self._noise_rms = float(max(0.92 * self._noise_rms + 0.08 * bg_est, 1e-5))
         elif len(act_rms) >= 8:
             p10_act = float(np.percentile(act_rms, 10))
             p90_act = float(np.percentile(act_rms, 90))
@@ -340,6 +357,8 @@ def extract_logmel_8k(win_8k: np.ndarray) -> np.ndarray:
     x = np.asarray(win_8k, dtype=np.float32).reshape(-1)
     if len(x) != WIN_SAMPLES_8K:
         x = prepare_2_5s_window_8k(x)
+    elif not np.all(np.isfinite(x)):
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     _, _, zxx = sig.stft(
         x,
         fs=float(SR_8K),
@@ -370,10 +389,16 @@ def _compute_temporal_delta(feat: np.ndarray, width: int = 2) -> np.ndarray:
 
 
 def extract_logmel_deltas_8k(win_8k: np.ndarray) -> np.ndarray:
-    """Native 8 kHz 3-channel [Log-Mel, Delta, Delta-Delta] with voiced-frame per-band CMVN [3, 64, 251]."""
+    """Native 8 kHz 3-ch [Global-Norm Log-Mel, Causal PCEN, PCEN Delta] [3, 64, 251] float32.
+
+    Preserves cross-band spectral envelope/tilt in ch0 (without destructive per-band CMVN)
+    and suppresses stationary CELP buzz / babble floor via causal PCEN in ch1 & ch2.
+    """
     x = np.asarray(win_8k, dtype=np.float32).reshape(-1)
     if len(x) != WIN_SAMPLES_8K:
         x = prepare_2_5s_window_8k(x)
+    elif not np.all(np.isfinite(x)):
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     _, _, zxx = sig.stft(
         x,
         fs=float(SR_8K),
@@ -385,22 +410,37 @@ def extract_logmel_deltas_8k(win_8k: np.ndarray) -> np.ndarray:
         padded=True,
     )
     power = (zxx.real * zxx.real + zxx.imag * zxx.imag).astype(np.float32)
-    mel = _MEL_FB_8K @ power
+    mel = _MEL_FB_8K @ power  # [64, 251]
     log_mel = np.log(np.maximum(mel, 1e-6)).astype(np.float32)
 
-    # Voiced/active frame mask for per-frequency-band CMVN (robust to AMR-NB tilt & silence padding)
+    # Active-frame mask so trailing/leading silence never skews standardization
     frame_e = log_mel.mean(axis=0)
     thr = max(float(np.percentile(frame_e, 25)), float(frame_e.max()) - 4.0)
     active = frame_e > thr
     if int(np.sum(active)) < 5:
         active = np.ones(log_mel.shape[1], dtype=bool)
 
-    def _cmvn_band(m: np.ndarray) -> np.ndarray:
-        mu = m[:, active].mean(axis=1, keepdims=True)
-        sd = np.maximum(m[:, active].std(axis=1, keepdims=True), 1e-4)
+    def _global_norm(m: np.ndarray) -> np.ndarray:
+        mu = float(m[:, active].mean())
+        sd = max(float(m[:, active].std()), 1e-4)
         return np.clip((m - mu) / sd, -4.0, 4.0).astype(np.float32)
 
-    ch0 = _cmvn_band(log_mel)
-    ch1 = _cmvn_band(_compute_temporal_delta(ch0, width=2))
-    ch2 = _cmvn_band(_compute_temporal_delta(ch1, width=2))
+    # Ch0: Global-normalized Log-Mel (preserves spectral tilt & formant envelope)
+    ch0 = _global_norm(log_mel)
+
+    # Ch1: Causal 1-pole IIR PCEN (s=0.04, alpha=0.98, delta=2.0, r=0.5)
+    s = 0.04
+    b_pcen = np.array([s], dtype=np.float32)
+    a_pcen = np.array([1.0, -(1.0 - s)], dtype=np.float32)
+    zi_base = sig.lfilter_zi(b_pcen, a_pcen).astype(np.float32)
+    zi = zi_base[None, :] * mel[:, :1]
+    smooth_m, _ = sig.lfilter(b_pcen, a_pcen, mel, axis=1, zi=zi)
+    pcen = np.power(
+        mel / np.power(1e-6 + np.maximum(smooth_m, 0.0), 0.98) + 2.0,
+        0.5,
+    ) - math.sqrt(2.0)
+    ch1 = _global_norm(pcen.astype(np.float32))
+
+    # Ch2: Temporal Delta of PCEN
+    ch2 = _global_norm(_compute_temporal_delta(ch1, width=2))
     return np.stack([ch0, ch1, ch2], axis=0).astype(np.float32)

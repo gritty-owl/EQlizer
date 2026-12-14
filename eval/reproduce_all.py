@@ -6,12 +6,18 @@ Dual-Branch v3 + GBDT Ensemble metrics and deployed operating-point thresholds).
 """
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
+
+import numpy as np
 
 from eval.call_sim import simulate_calls_and_eval
 from eval.fairness import run_fairness_audit
 from eval.invariance import run_invariance_suite
+from eval.metrics import compute_bfsi_roi_economics
+from runtime.loader import load_runtime_gate_config
+from runtime.schemas import DEFAULT_MODEL_VERSION
 
 
 def generate_results_summary_table(root: Path) -> Path:
@@ -81,28 +87,50 @@ def generate_results_summary_table(root: Path) -> Path:
     comb_far = cs.get("combined_non_distress_exposure_far", cs["call_level_false_handoff_rate"])
     rec_ci = cs.get("call_level_distress_recall_ci95", [])
     far_ci = cs.get("call_level_false_handoff_rate_ci95", [])
-    exp_roi = (swp.get("held_out_test_result", {}).get("held_out_bfsi_roi_10k") or {})
-    full_roi = (swp.get("held_out_test_result", {}).get("held_out_bfsi_roi_full_call_far_10k") or {})
+    exp_roi = compute_bfsi_roi_economics(recall=float(cs["call_level_distress_recall"]), call_far=float(comb_far), false_freeze_slippage_cost_inr=0.0)
+    full_roi = compute_bfsi_roi_economics(recall=float(cs["call_level_distress_recall"]), call_far=float(cs["call_level_false_handoff_rate"]), false_freeze_slippage_cost_inr=0.0)
     age_sub = fair["age_band"]["subgroups"]
     age_31_50_str = (
         f"; Age `31–50` Distress $\\Delta =$ `{fair['age_band']['distress_recall_delta_max']:.4f}`"
         if "distress_recall_delta_max" in fair["age_band"] and "31-50" in age_sub
         else ""
     )
-    boot_delta = s1.get("part_a_paired_speaker_bootstrap_en_test", {}).get("paired_delta_uar", {})
-    log_poe_tie = boot_delta.get("log_poe_vs_logreg", {})
-    gbdt_nn = boot_delta.get("gbdt_vs_dual_branch_nn", {})
+    ens_c = db.get("ensemble_config", {})
+    raw_ver = str(ens_c.get("model_version", DEFAULT_MODEL_VERSION))
+    ver_tag = raw_ver.replace("eqlizer-", "")
+    boot_section = s1.get("v52_paired_speaker_bootstrap_en_test") or s1.get("part_a_paired_speaker_bootstrap_en_test") or {}
+    boot_delta = boot_section.get("paired_delta_uar", {})
+    v52_vs_lr = boot_delta.get("v52_vs_logreg") or boot_delta.get("log_poe_vs_logreg", {})
+    v52_vs_base = boot_delta.get("v52_vs_base_db") or boot_delta.get("gbdt_vs_dual_branch_nn", {})
     boot_note = ""
-    if log_poe_tie and gbdt_nn:
-        boot_note = (
-            f"; paired 18-spk bootstrap: Log-PoE vs LogReg `Δ={log_poe_tie['point_diff']:+.4f}` (`p={log_poe_tie['two_sided_p']:.3f}`, tie), "
-            f"GBDT vs DB-NN `Δ={gbdt_nn['point_diff']:+.4f}` (`p={gbdt_nn['two_sided_p']:.3f}`)"
-        )
+    if v52_vs_lr and v52_vs_base:
+        if "v52_vs_logreg" in boot_delta:
+            boot_note = (
+                f"; paired 18-spk bootstrap: {ver_tag} vs LogReg `Δ={v52_vs_lr['point_diff']:+.4f}` (`p={v52_vs_lr['two_sided_p']:.3f}`), "
+                f"{ver_tag} vs Base DB `Δ={v52_vs_base['point_diff']:+.4f}` (`p={v52_vs_base['two_sided_p']:.3f}`)"
+            )
+        else:
+            boot_note = (
+                f"; paired 18-spk bootstrap: Log-PoE vs LogReg `Δ={v52_vs_lr['point_diff']:+.4f}` (`p={v52_vs_lr['two_sided_p']:.3f}`, tie), "
+                f"GBDT vs DB-NN `Δ={v52_vs_base['point_diff']:+.4f}` (`p={v52_vs_base['two_sided_p']:.3f}`)"
+            )
+    n100_ci = (swp.get("held_out_test_result", {}).get("held_out_test_n100_tight_ci") or {})
+    n100_note = (
+        f"; `n=100` tight CI: `{n100_ci['call_level_distress_recall']:.1%}` recall @ "
+        f"`{n100_ci['call_level_false_handoff_rate']:.1%}` full / "
+        f"`{n100_ci['combined_non_distress_exposure_far']:.1%}` exposure FAR (`{n100_ci['median_time_to_latch_sec']}s` median latch)"
+        if n100_ci
+        else ""
+    )
     prec_str = ""
     if exp_roi and full_roi:
+        full_val = full_roi["phase2_3_distress_routing_net_value_inr"]
+        exp_val = exp_roi["phase2_3_distress_routing_net_value_inr"]
+        full_fmt = f"+₹{full_val:,.0f}" if full_val >= 0 else f"-₹{abs(full_val):,.0f}"
+        exp_fmt = f"+₹{exp_val:,.0f}" if exp_val >= 0 else f"-₹{abs(exp_val):,.0f}"
         prec_str = (
             f"; precision @ 1.5% prev: `{full_roi['alert_precision_pct']:.2f}%` full / `{exp_roi['alert_precision_pct']:.2f}%` exposure; "
-            f"Copilot ₹0-slippage ROI: `₹{full_roi['phase2_3_distress_routing_net_value_inr']:,.0f}` / `+₹{exp_roi['phase2_3_distress_routing_net_value_inr']:,.0f}` + Phase 1 QA `+₹35,000`"
+            f"Copilot ₹0-slippage ROI: `{full_fmt}` / `{exp_fmt}` + Phase 1 QA `+₹35,000`"
         )
 
     hr_footnote = ""
@@ -127,18 +155,30 @@ def generate_results_summary_table(root: Path) -> Path:
             f"5-Class UAR `{ho.get('uar_5class', 0.0):.4f}` (all-148 binary distress AUROC `{az.get('binary_distress_auroc', 0.0):.4f}` / held-out `{ho.get('binary_distress_auroc', 0.0):.4f}`).\n"
         )
 
-    md = f"""# EQlizer v3.3.2 — Results Summary Table (`constraints.md` §5 & §8)
+    if ens_c.get("ssl_specialist_onnx"):
+        ssl_name = Path(str(ens_c["ssl_specialist_onnx"])).name
+        promo_desc = (
+            f"Hybrid {ver_tag} (`{ssl_name}` contiguous L0–L5 2.0 s PSTN SSL + "
+            f"`dual_branch_fp32.onnx` + HistGBDT ONNX, `pcen_v2_8k`) + Hardened SafetyGate & CRM Staging"
+        )
+    else:
+        promo_desc = (
+            f"Dual-Specialist {ver_tag} (`dual_branch_fp32.onnx` v4.1 + SSL-distilled "
+            f"`dual_branch_stage_c_fp32.onnx` + `<1 ms` HistGBDT ONNX, `pcen_v2_8k`) + Hardened SafetyGate & CRM Staging"
+        )
 
-*Generated reproducibly via `make reproduce` on frozen speaker-independent held-out splits (`{corpora_str}`, 50/50 clean+noisy unseen `G.711 A-law`). Promoted runtime: Dual-Branch v3 + `<1 ms` HistGBDT ONNX Ensemble + Stage 1/2 SafetyGate v3.3.*
+    md = f"""# EQlizer {ver_tag} — Results Summary Table (`constraints.md` §5 & §8)
+
+*Generated reproducibly via `make reproduce` on frozen speaker-independent held-out splits (`{corpora_str}`, 50/50 clean+noisy unseen `G.711 A-law`). Promoted runtime: {promo_desc}.*
 
 | # | Official Metric (`constraints.md` §5) | EQlizer Value | Test Set Used | Baseline Value |
 |---:|---|---|---|---|
-| 1a | **Arousal CCC** | **{db_m['arousal_ccc']:.4f}** (Tier-0: `{t0_m['arousal_ccc']:.4f}`) | Held-out EN `CREMA-D + RAVDESS` (`n={n_test_en}`, {n_en_spk} unseen speakers, 8 kHz) | `eGeMAPS+Ridge`: `{b1_m['arousal_ccc']:.4f}` |
-| 1b | **Valence CCC** | **{db_m['valence_ccc']:.4f}** (Tier-0: `{t0_m['valence_ccc']:.4f}`) | Held-out EN `CREMA-D + RAVDESS` (`n={n_test_en}`, {n_en_spk} unseen speakers, 8 kHz) | `eGeMAPS+Ridge`: `{b1_m['valence_ccc']:.4f}` |
-| 2 | **Discrete 5-Class UAR** | **{db_m['uar_5class']:.4f}** (95% spk CI: `{db_m['uar_speaker_ci95']}`; cold: `{db_m.get('uar_5class_cold', db_m['uar_5class']):.4f}`; Tier-0: `{t0_m['uar_5class']:.4f}`{boot_note}) | Held-out EN (`n={n_test_en}`, {n_en_spk} spk) + HI 4-cls UAR `{db['iitkgp_hi_test']['uar_4class_leakfree']:.4f}` (`n={n_test_hi}`, {n_hi_spk} spk) | `eGeMAPS+LogReg`: `{b1_m['uar_5class']:.4f}` |
+| 1a | **Arousal CCC** | **{db_m['arousal_ccc']:.4f}** (Tier-0: `{t0_m['arousal_ccc']:.4f}`) | Held-out EN `CREMA-D + RAVDESS` (`n={n_test_en}`, {n_en_spk} unseen spk, 8 kHz, Russell circumplex proxy) | `eGeMAPS+Ridge`: `{b1_m['arousal_ccc']:.4f}` |
+| 1b | **Valence CCC** | **{db_m['valence_ccc']:.4f}** (Tier-0: `{t0_m['valence_ccc']:.4f}`) | Held-out EN `CREMA-D + RAVDESS` (`n={n_test_en}`, {n_en_spk} unseen spk, 8 kHz, Russell circumplex proxy) | `eGeMAPS+Ridge`: `{b1_m['valence_ccc']:.4f}` |
+| 2 | **Discrete 5-Class UAR** | **{db_m['uar_5class']:.4f}** (95% spk CI: `{db_m['uar_speaker_ci95']}`; traj: `{db_m.get('uar_5class_traj', db_m.get('uar_5class_cold', db_m['uar_5class'])):.4f}`; Tier-0: `{t0_m['uar_5class']:.4f}`{boot_note}) | Held-out EN (`n={n_test_en}`, {n_en_spk} spk) + HI 4-cls UAR `{db['iitkgp_hi_test']['uar_4class_leakfree']:.4f}` (`n={n_test_hi}`, {n_hi_spk} spk) | `eGeMAPS+LogReg`: `{db.get('baseline_logreg_en_uar_cold', b1_m['uar_5class']):.4f}` |
 | 3 | **Content-Invariance Ablation** | Matched-text UAR **{eq_inv_uar:.4f}** (`+{inv['matched_text_ablation']['uar_gain_over_text']:.4f}` vs text); Reversed-speech Arousal $r=$ **`{inv['time_reversed_stability']['arousal_forward_vs_reversed_pearson_r']:.4f}`**; {inv['n_unique_sentences']}-way Lexical probe {pre_grl_str}`{probe_info['post_grl_probe_accuracy']:.4f}` vs `{probe_info['chance_accuracy']:.4f}` chance (`{probe_info['ratio_to_chance']}x`){bn_str} | Matched-text held-out clips (`n={inv['n_test_matched_clips']}`) | Text-only baseline: `{inv['matched_text_ablation']['text_only_baseline_uar']:.4f}` |
 | 4 | **PTP Commitment Credibility (Stretch)** | **not attempted** *(gated behind Core-Complete per `DECISIONS.md`)* | — | — |
-| 5 | **Distress Recall @ Stated Call-Level FAR** | **{cs['call_level_distress_recall']:.2%}** (CI95 `{rec_ci}`) recall @ **{cs['call_level_false_handoff_rate']:.2%}** (CI95 `{far_ci}`) full-call FAR / **{comb_far:.2%}** combined exposure FAR (median latch: `{cs['median_time_to_latch_sec']}s`, abstention: `{cs['uncertainty_abstention_rate']:.2%}`{prec_str}) | Crossfaded held-out calls (`n={cs['n_distress_calls'] + cs['n_non_distress_calls']}`, `tau={cs['tau_distress']}`, `tau_hi={cs['tau_hi']}`, `k={cs['k_hits']}/{cs['n_window']}`, 50/50 clean+noisy G.711 A-law) | Unweighted frame softmax (1-frame latches >80% FAR) |
+| 5 | **Distress Recall @ Stated Call-Level FAR** | **{cs['call_level_distress_recall']:.2%}** (CI95 `{rec_ci}`) recall @ **{cs['call_level_false_handoff_rate']:.2%}** (CI95 `{far_ci}`) full-call FAR / **{comb_far:.2%}** combined exposure FAR (median latch: `{cs['median_time_to_latch_sec']}s`, abstention: `{cs['uncertainty_abstention_rate']:.2%}`{n100_note}{prec_str}) | Crossfaded held-out calls (`n={cs['n_distress_calls'] + cs['n_non_distress_calls']}`, `tau={cs['tau_distress']}`, `tau_hi={cs['tau_hi']}`, `k={cs['k_hits']}/{cs['n_window']}`, 50/50 clean+noisy G.711 A-law) | Unweighted frame softmax (1-frame latches >80% FAR) |
 | 6 | **Demographic Fairness Gaps ($\\Delta_{{\\max}}$ UAR)** | EN Gender UAR $\\Delta =$ **`{gender_gap:.4f}`**{gender_dis_str}{strat_gender_str}, Age (`18–30 / 31–50`, `n_spk>=2`) UAR $\\Delta =$ **`{age_gap:.4f}`**{age_31_50_str} *(all HI slices carry `low_speaker_sample_warning: true`)* | `{corpora_str}` held-out speakers ({n_test_spk} speakers, speaker-cluster bootstrap CIs, evaluated at deployed `tau={deployed_tau}`) | Reported with 95% CIs + PR-AUC/AUROC |
 | 7 | **Streaming CPU Latency (1 Hz vs `<500 ms` SLA)** | **`p50 = {lat_p50:.1f} ms`, `p95 = {lat_p95:.1f} ms`** (incl. SafetyGate + real disk-WAL SQLite `synchronous=FULL`) | {lat_chunks} continuous 1 Hz 8 kHz chunks on CPU | Real `WavLM-Base` L0–L6 FP32: `1,867.3 ms p95` (killed) |
 {hr_footnote}"""
@@ -159,6 +199,39 @@ if __name__ == "__main__":
     root_dir = Path(__file__).resolve().parents[1]
     manifest = root_dir / "data" / "processed" / "manifest_frozen.csv"
     models = root_dir / "models"
+    cache_npz = root_dir / "data" / "processed" / "features_cache_8k.npz"
+    ens_cfg_p = models / "ensemble_config.json"
+    ens_cfg = json.loads(ens_cfg_p.read_text(encoding="utf-8")) if ens_cfg_p.exists() else {}
+    has_configured_specialist = any(
+        bool(ens_cfg.get(k)) and ((models / Path(str(ens_cfg[k])).name).exists() or Path(str(ens_cfg[k])).exists())
+        for k in ("ssl_specialist_onnx", "aux_dual_branch_onnx")
+    )
+    if cache_npz.exists() and (
+        has_configured_specialist
+        or (models / "ssl_pstn_6l_v7_fp32.onnx").exists()
+        or (models / "ssl_pstn_6l_fp32.onnx").exists()
+        or (models / "dual_branch_stage_c_fp32.onnx").exists()
+    ):
+        from eval.stage1_calibration import run_v52_paired_bootstrap
+        from runtime.normaliser import NormaliserPriors
+
+        with manifest.open("r", encoding="utf-8") as _f:
+            _base_rows = list(csv.DictReader(_f))
+        _cd = np.load(cache_npz)
+        _rows = [_base_rows[int(i)] for i in _cd["manifest_indices"]]
+        _pd = np.load(models / "priors_egemaps_8k.npz")
+        _priors = NormaliserPriors(mu_pop=_pd["mu_pop"], sigma_pop=_pd["sigma_pop"])
+        _v52_boot = run_v52_paired_bootstrap(
+            root_dir,
+            _rows,
+            _cd["X_raw"].astype(np.float32),
+            _cd["M_all"].astype(np.float32),
+            _priors,
+        )
+        _s1_path = root_dir / "eval" / "stage1_calibration_results.json"
+        _s1_obj = json.loads(_s1_path.read_text(encoding="utf-8")) if _s1_path.exists() else {}
+        _s1_obj["v52_paired_speaker_bootstrap_en_test"] = _v52_boot
+        _s1_path.write_text(json.dumps(_s1_obj, indent=2), encoding="utf-8")
     run_invariance_suite(manifest, models, root_dir / "eval" / "invariance_results.json")
     sweep_path = root_dir / "eval" / "operating_point_sweep.json"
     if args.full_sweep:
@@ -167,18 +240,22 @@ if __name__ == "__main__":
 
         run_operating_point_sweep(root_dir)
         run_300s_benchmark(root_dir)
-    elif sweep_path.exists():
-        sel = json.loads(sweep_path.read_text(encoding="utf-8")).get("selected_val_operating_point", {})
-        tau_v = float(sel.get("tau", 0.325))
+    elif sweep_path.exists() or (models / "ensemble_config.json").exists():
+        gcfg = load_runtime_gate_config(models, fallback_sweep_json=sweep_path)
         simulate_calls_and_eval(
             manifest,
             models,
             root_dir / "eval" / "call_sim_results.json",
-            tau_distress=tau_v,
-            tau_hi=float(sel.get("tau_hi", 0.55)),
-            k_hits=int(sel.get("k", 3)),
-            n_window=int(sel.get("n", 5)),
-            quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau_v, 0.25))),
+            tau_distress=gcfg.tau_distress,
+            tau_hi=gcfg.tau_hi,
+            k_hits=gcfg.k_hits,
+            n_window=gcfg.n_window,
+            quad_min_p_distress=gcfg.quad_min_p_distress,
+            cusum_threshold=gcfg.cusum_threshold,
+            cusum_drift=gcfg.cusum_drift,
+            cusum_prior=gcfg.cusum_prior,
+            max_norm_entropy=gcfg.max_norm_entropy,
+            entropy_abstain_floor=gcfg.entropy_abstain_floor,
         )
     else:
         simulate_calls_and_eval(manifest, models, root_dir / "eval" / "call_sim_results.json")

@@ -1,4 +1,4 @@
-"""DPDP-Clean Post-Call Batch QA CLI for EQlizer v3.3.2 (Phase-1 Bank/NBFC Production Wedge).
+"""DPDP-Clean Post-Call Batch QA CLI for EQlizer v7.0 (Phase-1 Bank/NBFC Production Wedge).
 
 DPDP Compliance Rules:
 - `mode="ivr_consented_borrower"`: scores borrower channel (ch 0) ONLY on calls with a
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import json
 import math
 import time
@@ -26,20 +27,19 @@ import scipy.signal as sig
 import soundfile as sf
 
 from runtime.audio_dsp import (
-    RingBuffer8k,
     SR_8K,
-    SobbingSafeVADTracker,
-    WIN_SAMPLES_8K,
     apply_telephony_bandpass_8k,
     sanitize_headroom_8k,
 )
 from runtime.audit_store import DPDPAuditStore
-from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
-from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
+from runtime.crm_policy import CrmPolicyConfig
+from runtime.loader import load_runtime_gate_config, load_runtime_stack
+from runtime.model_onnx import OnnxTier0Predictor
+from runtime.normaliser import NormaliserPriors
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.policy_engine import GateConfig
-from runtime.schemas import ConsentFlags, GateContext
-from runtime.stream_engine import StreamingSession, StubAcousticPredictor
+from runtime.schemas import ConsentFlags, DEFAULT_MODEL_VERSION, GateContext, LoanType
+from runtime.stream_engine import AcousticFrameProcessor, StreamingSession, StubAcousticPredictor
 
 VALID_BATCH_QA_MODES: tuple[str, ...] = ("ivr_consented_borrower", "agent_conduct_only")
 
@@ -55,25 +55,6 @@ def _load_consent_manifest(manifest_csv: Path) -> dict[str, dict]:
     return out
 
 
-def _load_tuned_gate_cfg(root: Path) -> GateConfig:
-    sweep_p = root / "eval" / "operating_point_sweep.json"
-    if sweep_p.exists():
-        data = json.loads(sweep_p.read_text(encoding="utf-8"))
-        sel = data.get("selected_val_operating_point", {})
-        if sel:
-            tau_val = float(sel.get("tau", 0.325))
-            return GateConfig(
-                tau_distress=tau_val,
-                tau_hi=float(sel.get("tau_hi", 0.55)),
-                k_hits=int(sel.get("k", 3)),
-                n_window=int(sel.get("n", 5)),
-                quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau_val, 0.25))),
-                max_norm_entropy=float(sel.get("max_norm_entropy", data.get("max_norm_entropy", 0.90))),
-                entropy_abstain_floor=float(sel.get("entropy_abstain_floor", data.get("entropy_abstain_floor", 0.03))),
-            )
-    return GateConfig()
-
-
 def _read_channel_8k(wav_path: Path, channel_idx: int, require_stereo: bool = False) -> np.ndarray:
     x, sr = sf.read(wav_path, dtype="float32", always_2d=False)
     if require_stereo and (x.ndim != 2 or x.shape[1] <= channel_idx):
@@ -87,7 +68,7 @@ def _read_channel_8k(wav_path: Path, channel_idx: int, require_stereo: bool = Fa
     if sr != SR_8K:
         g = np.gcd(sr, SR_8K)
         x = sig.resample_poly(x, SR_8K // g, sr // g).astype(np.float32)
-    return apply_telephony_bandpass_8k(sanitize_headroom_8k(x))
+    return np.clip(apply_telephony_bandpass_8k(sanitize_headroom_8k(x)), -0.9999, 0.9999).astype(np.float32)
 
 
 def _decision_severity(dec) -> int:
@@ -119,11 +100,13 @@ def _evaluate_agent_conduct_stream(
     ema_alpha: float = 0.45,
 ) -> dict:
     """Evaluate isolated agent stereo channel purely for conduct QA (never runs borrower SafetyGate or locks)."""
-    ring = RingBuffer8k()
-    vad = SobbingSafeVADTracker(sr=SR_8K)
-    normaliser = PriorClampedNormaliser(priors=priors)
     active_pred = predictor or StubAcousticPredictor()
-    needs_16k = hasattr(active_pred, "wavlm_sess")
+    processor = AcousticFrameProcessor(
+        predictor=active_pred,
+        egemaps_extractor=eg_ext,
+        normaliser_priors=priors,
+        apply_dsp=False,
+    )
 
     ema_a: float | None = None
     ema_p: np.ndarray | None = None
@@ -133,59 +116,53 @@ def _evaluate_agent_conduct_stream(
     high_hostility_windows = 0
     peak_p_angry = 0.0
     peak_arousal = -1.0
+    corrupt_audio_detected = False
 
-    for s in range(n_sec):
-        chunk = pcm[s * SR_8K : (s + 1) * SR_8K]
-        ring.push(chunk)
-        if needs_16k:
-            win_8k, win_16k = ring.get_window()
-        else:
-            win_8k = ring.get_window_8k()
-            win_16k = np.empty(0, dtype=np.float32)
-
-        vad_m = vad.analyze_window(win_8k)
-        is_voiced = vad_m.voiced_ratio >= gate_cfg.min_voiced_ratio
-        if eg_ext is not None:
-            eg_win = (
-                ring.get_active_filled_8k()
-                if (SR_8K // 2 <= ring._filled < WIN_SAMPLES_8K)
-                else win_8k
+    try:
+        for s in range(n_sec):
+            chunk = pcm[s * SR_8K : (s + 1) * SR_8K]
+            frame = processor.analyze_chunk(
+                chunk,
+                min_voiced_ratio=gate_cfg.min_voiced_ratio,
+                skip_inference_on_silence=True,
+                force_skip_inference=False,
             )
-            raw_88 = eg_ext.extract(eg_win)
-        else:
-            raw_88 = np.zeros(88, dtype=np.float32)
-        norm_93 = normaliser.transform(raw_88, is_voiced=is_voiced)
+            if frame.corrupt_pcm or not frame.raw_finite:
+                corrupt_audio_detected = True
+                break
+            if not frame.ran_inference or not frame.is_voiced:
+                continue
 
-        pred_out = active_pred.predict(win_8k, win_16k, norm_93)
-        a_raw = float(pred_out[0])
-        p_arr = np.asarray(pred_out[2], dtype=np.float64)
-        if not (math.isfinite(a_raw) and p_arr.shape == (5,) and bool(np.all(np.isfinite(p_arr)))):
-            continue
-        if not is_voiced:
-            continue
+            voiced_windows += 1
+            if frame.snr_db < gate_cfg.min_snr_db:
+                low_snr_windows += 1
 
-        voiced_windows += 1
-        if vad_m.snr_db < gate_cfg.min_snr_db:
-            low_snr_windows += 1
+            a_raw = frame.a_raw
+            p_arr = frame.p_arr
+            if ema_a is None or ema_p is None:
+                ema_a, ema_p = a_raw, p_arr
+            else:
+                ema_a = ema_alpha * a_raw + (1.0 - ema_alpha) * ema_a
+                ema_p = ema_alpha * p_arr + (1.0 - ema_alpha) * ema_p
+                ema_p = ema_p / max(float(np.sum(ema_p)), 1e-9)
 
-        if ema_a is None or ema_p is None:
-            ema_a, ema_p = a_raw, p_arr
-        else:
-            ema_a = ema_alpha * a_raw + (1.0 - ema_alpha) * ema_a
-            ema_p = ema_alpha * p_arr + (1.0 - ema_alpha) * ema_p
-            ema_p = ema_p / max(float(np.sum(ema_p)), 1e-9)
+            p_stressed = float(ema_p[1])
+            p_angry = float(ema_p[2])
+            peak_p_angry = max(peak_p_angry, p_angry)
+            peak_arousal = max(peak_arousal, float(ema_a))
 
-        p_stressed = float(ema_p[1])
-        p_angry = float(ema_p[2])
-        peak_p_angry = max(peak_p_angry, p_angry)
-        peak_arousal = max(peak_arousal, float(ema_a))
+            if p_angry >= gate_cfg.t_angry or (p_stressed >= gate_cfg.t_stressed and ema_a >= 0.40):
+                elevated_hostility_windows += 1
+            if p_angry >= 0.70:
+                high_hostility_windows += 1
+    finally:
+        processor.close()
 
-        if p_angry >= gate_cfg.t_angry or (p_stressed >= gate_cfg.t_stressed and ema_a >= 0.40):
-            elevated_hostility_windows += 1
-        if p_angry >= 0.70:
-            high_hostility_windows += 1
-
-    if elevated_hostility_windows >= 3 or high_hostility_windows >= 2:
+    if corrupt_audio_detected:
+        final_action = "AGENT_AUDIO_CORRUPT_QA"
+        reason = "R-AGENT-CORRUPT-AUDIO"
+        queue_tier = "TIER2_TECH_FALLBACK"
+    elif elevated_hostility_windows >= 3 or high_hostility_windows >= 2:
         final_action = "AGENT_CONDUCT_SUPERVISOR_REVIEW"
         reason = "R-AGENT-HOSTILITY"
         queue_tier = "QA_AGENT_CONDUCT_HIGH"
@@ -208,10 +185,68 @@ def _evaluate_agent_conduct_stream(
         "final_action": final_action,
         "reason": reason,
         "queue_tier": queue_tier,
+        "crm_stage_code": "NONE",
         "cross_call_lock": False,
+        "model_version": getattr(active_pred, "model_version", DEFAULT_MODEL_VERSION),
         "elevated_hostility_windows": elevated_hostility_windows,
         "peak_p_angry": round(peak_p_angry, 4),
     }
+
+
+def _parse_manifest_row(rec: dict, row_idx: int) -> tuple[str, str, int, float, LoanType, bool, bool, str]:
+    """Validate and parse a single consent-manifest CSV row; raises ValueError to fail closed per row."""
+    default_call = f"BATCH-{row_idx + 1:03d}"
+    default_tok = f"TOK_{row_idx + 1:03d}"
+    call_id = str(rec.get("call_id") or default_call).strip() or default_call
+    token = str(rec.get("borrower_token") or default_tok).strip() or default_tok
+
+    raw_aff = str(rec.get("affect_analysis", "false")).strip().lower()
+    if raw_aff in ("1", "true", "yes"):
+        affect_ok = True
+    elif raw_aff in ("0", "false", "no", ""):
+        affect_ok = False
+    else:
+        raise ValueError(f"Invalid affect_analysis value: {rec.get('affect_analysis')!r}")
+
+    raw_dpd = rec.get("dpd_bucket", 45)
+    raw_dpd_s = str(raw_dpd).strip() if raw_dpd is not None else ""
+    if not raw_dpd_s:
+        dpd = 45
+    else:
+        try:
+            dpd = int(raw_dpd_s)
+        except ValueError as exc:
+            raise ValueError(f"Invalid dpd_bucket: {raw_dpd!r}") from exc
+        if dpd < 0:
+            raise ValueError(f"Negative dpd_bucket: {dpd}")
+
+    raw_ist = rec.get("ist_hour", 11.0)
+    raw_ist_s = str(raw_ist).strip() if raw_ist is not None else ""
+    if not raw_ist_s:
+        ist_hour = 11.0
+    else:
+        try:
+            ist_hour = float(raw_ist_s)
+        except ValueError as exc:
+            raise ValueError(f"Invalid ist_hour: {raw_ist!r}") from exc
+        if not math.isfinite(ist_hour):
+            raise ValueError(f"Non-finite ist_hour: {raw_ist!r}")
+
+    raw_lt = str(rec.get("loan_type", "general_recovery")).strip() or "general_recovery"
+    if raw_lt not in ("general_recovery", "microfinance_loan"):
+        raise ValueError(f"Invalid loan_type: {raw_lt!r}")
+    loan_t: LoanType = raw_lt  # type: ignore[assignment]
+
+    raw_he = str(rec.get("hardship_eligible", "true")).strip().lower()
+    if raw_he in ("0", "false", "no"):
+        hardship_ok = False
+    elif raw_he in ("1", "true", "yes", ""):
+        hardship_ok = True
+    else:
+        raise ValueError(f"Invalid hardship_eligible: {rec.get('hardship_eligible')!r}")
+
+    notice_v = str(rec.get("notice_version_id") or "IVR-EN-HI-v1.0").strip() or "IVR-EN-HI-v1.0"
+    return call_id, token, dpd, ist_hour, loan_t, affect_ok, hardship_ok, notice_v
 
 
 def run_batch_qa(
@@ -222,6 +257,9 @@ def run_batch_qa(
     allow_stub: bool = False,
     consent_manifest: Path | None = None,
     allow_demo_unmanifested: bool = False,
+    crm_policy: CrmPolicyConfig | None = None,
+    db_path: Path | str | None = None,
+    jsonl_out: Path | None = None,
 ) -> tuple[list[dict], float]:
     if mode not in VALID_BATCH_QA_MODES:
         raise ValueError(f"Unsupported mode={mode!r}; expected one of {VALID_BATCH_QA_MODES}")
@@ -248,27 +286,37 @@ def run_batch_qa(
         if consent_manifest is not None and not consent_manifest.exists():
             raise FileNotFoundError(f"Consent manifest not found: {consent_manifest}")
 
-    priors = None
-    if priors_npz.exists():
-        d = np.load(priors_npz)
-        priors = NormaliserPriors(mu_pop=d["mu_pop"], sigma_pop=d["sigma_pop"])
     if dual_onnx.exists():
-        predictor = OnnxDualBranchPredictor(dual_onnx, n_threads=2)
-    elif tier0_onnx.exists():
-        predictor = OnnxTier0Predictor(tier0_onnx, n_threads=2)
+        stack = load_runtime_stack(mdir, crm_policy=crm_policy, n_threads=2)
+        predictor = stack.predictor
+        eg_ext = stack.egemaps_extractor
+        priors = stack.priors
+        gate_cfg = stack.gate_cfg
     else:
-        predictor = None
-    eg_ext = OpenSmileEGemapsExtractor(SR_8K) if predictor is not None else None
-    gate_cfg = _load_tuned_gate_cfg(root)
+        priors = None
+        if priors_npz.exists():
+            d = np.load(priors_npz)
+            priors = NormaliserPriors(mu_pop=d["mu_pop"], sigma_pop=d["sigma_pop"])
+        predictor = OnnxTier0Predictor(tier0_onnx, n_threads=2) if tier0_onnx.exists() else None
+        eg_ext = OpenSmileEGemapsExtractor(SR_8K) if predictor is not None else None
+        gate_cfg = load_runtime_gate_config(
+            mdir, crm_policy=crm_policy, fallback_sweep_json=root / "eval" / "operating_point_sweep.json"
+        )
+    if predictor is None and not allow_stub:
+        raise FileNotFoundError(
+            f"No usable ONNX model loaded from {mdir}. Refusing silent fallback to StubAcousticPredictor."
+        )
     manifest_map = _load_consent_manifest(consent_manifest) if consent_manifest is not None else None
 
     wavs = sorted(wav_dir.rglob("*.wav"))[:limit]
-    store = DPDPAuditStore(":memory:")
+    store = DPDPAuditStore(db_path if db_path is not None else ":memory:")
     rows: list[dict] = []
+    jsonl_records: list[dict] = []
     total_audio_sec = 0.0
     t_start = time.perf_counter()
 
     ch_idx = 1 if is_agent_mode else 0
+    model_ver = getattr(predictor, "model_version", DEFAULT_MODEL_VERSION)
 
     for i, wav_path in enumerate(wavs):
         pcm = _read_channel_8k(wav_path, channel_idx=ch_idx, require_stereo=is_agent_mode)
@@ -276,50 +324,77 @@ def run_batch_qa(
         total_audio_sec += n_sec
 
         if is_agent_mode:
-            rows.append(
-                _evaluate_agent_conduct_stream(
-                    pcm=pcm,
-                    wav_name=wav_path.name,
-                    n_sec=n_sec,
-                    predictor=predictor,
-                    eg_ext=eg_ext,
-                    priors=priors,
-                    gate_cfg=gate_cfg,
-                )
+            row = _evaluate_agent_conduct_stream(
+                pcm=pcm,
+                wav_name=wav_path.name,
+                n_sec=n_sec,
+                predictor=predictor,
+                eg_ext=eg_ext,
+                priors=priors,
+                gate_cfg=gate_cfg,
             )
+            rows.append(row)
+            jsonl_records.append({**row, "crm_spec": None, "manifest_error": None})
             continue
 
+        manifest_error: str | None = None
         if manifest_map is not None:
-            # Fail-closed DPDP consent verification: missing or false entry -> NO_INFERENCE_HUMAN_QUEUE
+            # Fail-closed DPDP consent & schema verification: missing or invalid entry -> NO_INFERENCE_HUMAN_QUEUE
             rec = manifest_map.get(wav_path.name)
             if rec is None:
+                call_id = f"BATCH-{i + 1:03d}"
                 affect_ok = False
                 token = f"TOK_{i + 1:03d}"
                 dpd = 45
-                loan_t = "general_recovery"
+                ist_hour = 11.0
+                loan_t: LoanType = "general_recovery"
+                hardship_ok = True
                 notice_v = "MISSING-CONSENT-MANIFEST"
             else:
-                affect_ok = str(rec.get("affect_analysis", "false")).strip().lower() in ("1", "true", "yes")
-                token = str(rec.get("borrower_token", f"TOK_{i + 1:03d}")).strip() or f"TOK_{i + 1:03d}"
-                dpd = int(rec.get("dpd_bucket", 45))
-                raw_lt = str(rec.get("loan_type", "general_recovery")).strip()
-                loan_t = raw_lt if raw_lt in ("general_recovery", "microfinance_loan") else "general_recovery"
-                notice_v = str(rec.get("notice_version_id", "IVR-EN-HI-v1.0")).strip() or "IVR-EN-HI-v1.0"
+                try:
+                    call_id, token, dpd, ist_hour, loan_t, affect_ok, hardship_ok, notice_v = _parse_manifest_row(
+                        rec, i
+                    )
+                except ValueError as exc:
+                    manifest_error = str(exc)
+                    call_id = str(rec.get("call_id") or f"BATCH-{i + 1:03d}").strip() or f"BATCH-{i + 1:03d}"
+                    token = str(rec.get("borrower_token") or f"TOK_{i + 1:03d}").strip() or f"TOK_{i + 1:03d}"
+                    err_row = {
+                        "file": wav_path.name,
+                        "call_id": call_id,
+                        "borrower_token": token,
+                        "duration_s": n_sec,
+                        "final_action": "NO_INFERENCE_HUMAN_QUEUE",
+                        "reason": "R-MANIFEST-INVALID",
+                        "queue_tier": "NONE",
+                        "crm_stage_code": "NONE",
+                        "cross_call_lock": False,
+                        "model_version": model_ver,
+                        "manifest_error": manifest_error,
+                    }
+                    rows.append(err_row)
+                    jsonl_records.append({**err_row, "crm_spec": None})
+                    continue
         else:
+            call_id = f"BATCH-{i + 1:03d}"
             affect_ok = True
             token = f"TOK_{i + 1:03d}"
             dpd = 45
+            ist_hour = 11.0
             loan_t = "general_recovery"
+            hardship_ok = True
             notice_v = "DEMO-UNMANIFESTED"
 
         ctx = GateContext(
-            call_id=f"BATCH-{i + 1:03d}",
+            call_id=call_id,
             borrower_token=token,
             loan_type=loan_t,
+            ist_hour=ist_hour,
             dpd_bucket=dpd,
+            hardship_eligible=hardship_ok,
             consent=ConsentFlags(recording=True, affect_analysis=affect_ok, notice_version_id=notice_v),
         )
-        sess = StreamingSession(
+        with StreamingSession(
             ctx=ctx,
             audit_store=store,
             predictor=predictor,
@@ -327,32 +402,49 @@ def run_batch_qa(
             normaliser_priors=priors,
             gate_cfg=gate_cfg,
             apply_dsp=False,  # _read_channel_8k already applied headroom + telephony bandpass once
-        )
-        peak_dec = None
-        peak_sev = -1
-        for s in range(n_sec):
-            chunk = pcm[s * SR_8K : (s + 1) * SR_8K]
-            out = sess.step_1s(chunk)
-            sev = _decision_severity(out.decision)
-            if sev >= peak_sev:
-                peak_sev = sev
-                peak_dec = out.decision
+        ) as sess:
+            peak_dec = None
+            peak_sev = -1
+            for s in range(n_sec):
+                chunk = pcm[s * SR_8K : (s + 1) * SR_8K]
+                out = sess.step_1s(chunk)
+                sev = _decision_severity(out.decision)
+                if sev >= peak_sev:
+                    peak_sev = sev
+                    peak_dec = out.decision
 
         dec = peak_dec
-        rows.append(
+        row = {
+            "file": wav_path.name,
+            "call_id": call_id,
+            "borrower_token": token,
+            "duration_s": n_sec,
+            "final_action": dec.action,
+            "reason": ",".join(dec.reason_codes),
+            "queue_tier": dec.queue_tier,
+            "crm_stage_code": dec.crm_staged_action or "NONE",
+            "cross_call_lock": dec.account_locked_sqlite,
+            "model_version": model_ver,
+        }
+        rows.append(row)
+        jsonl_records.append(
             {
-                "file": wav_path.name,
-                "duration_s": n_sec,
-                "final_action": dec.action,
-                "reason": ",".join(dec.reason_codes),
-                "queue_tier": dec.queue_tier,
-                "cross_call_lock": dec.account_locked_sqlite,
+                **row,
+                "crm_spec": dataclasses.asdict(dec.crm_spec) if dec.crm_spec is not None else None,
+                "manifest_error": None,
             }
         )
 
     elapsed = max(time.perf_counter() - t_start, 1e-6)
     rtf_speedup = total_audio_sec / elapsed
     store.close()
+    if jsonl_out is not None:
+        jsonl_p = Path(jsonl_out)
+        jsonl_p.parent.mkdir(parents=True, exist_ok=True)
+        jsonl_p.write_text(
+            "\n".join(json.dumps(r, sort_keys=True) for r in jsonl_records) + ("\n" if jsonl_records else ""),
+            encoding="utf-8",
+        )
     return rows, rtf_speedup
 
 
@@ -360,18 +452,19 @@ def format_markdown_table(rows: list[dict], speedup_x: float) -> str:
     lines = [
         f"### EQlizer Batch QA Compliance Report ({len(rows)} calls | {speedup_x:.1f}x real-time CPU throughput)",
         "",
-        "| File | Dur (s) | Final Action | Reason | Queue Tier | Cross-Call Lock |",
-        "|---|---:|---|---|---|---|",
+        "| File | Dur (s) | Final Action | Reason | Queue Tier | CRM Stage | Cross-Call Lock |",
+        "|---|---:|---|---|---|---|---|",
     ]
     for r in rows:
         lines.append(
-            f"| `{r['file']}` | {r['duration_s']} | {r['final_action']} | `{r['reason']}` | `{r['queue_tier']}` | {r['cross_call_lock']} |"
+            f"| `{r['file']}` | {r['duration_s']} | {r['final_action']} | `{r['reason']}` | "
+            f"`{r['queue_tier']}` | `{r.get('crm_stage_code', 'NONE')}` | {r['cross_call_lock']} |"
         )
     return "\n".join(lines)
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="EQlizer v3.3.2 Post-Call Batch QA CLI")
+    ap = argparse.ArgumentParser(description="EQlizer v7.0 Post-Call Batch QA CLI")
     ap.add_argument("wav_dir", type=Path)
     ap.add_argument("--mode", choices=VALID_BATCH_QA_MODES, default="ivr_consented_borrower")
     ap.add_argument("--limit", type=int, default=10)
@@ -387,6 +480,8 @@ if __name__ == "__main__":
         help="Explicit opt-in to bypass --consent-manifest requirement (synthetic dry-run demos only)",
     )
     ap.add_argument("--allow-stub", action="store_true", help="Allow toy StubAcousticPredictor when ONNX is absent (dry-run only)")
+    ap.add_argument("--db-path", type=Path, default=None, help="Optional SQLite audit/lock DB path for persistent Batch QA runs")
+    ap.add_argument("--jsonl-out", type=Path, default=None, help="Optional JSONL path to export per-call QA & staged CRM specs")
     args = ap.parse_args()
     out_rows, sp = run_batch_qa(
         args.wav_dir,
@@ -395,5 +490,7 @@ if __name__ == "__main__":
         allow_stub=args.allow_stub,
         consent_manifest=args.consent_manifest,
         allow_demo_unmanifested=args.allow_demo_unmanifested,
+        db_path=args.db_path,
+        jsonl_out=args.jsonl_out,
     )
     print(format_markdown_table(out_rows, sp))

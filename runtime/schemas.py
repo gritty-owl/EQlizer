@@ -40,14 +40,28 @@ CrmStageCode = Literal[
 LockMode = Literal[
     "SOFT_BOT_SUPPRESSION",
     "CONFIRMED_HARD_COOLOFF",
+    "CONFIRMED_PRIORITY_CALLBACK",
     "CONFIRMED_SAME_DAY_REVIEW",
     "CONFIRMED_POST_THRESHOLD_REVIEW",
 ]
-DeliveryState = Literal["CONFIRMED_LOCAL"]
+DeliveryState = Literal[
+    "CONFIRMED_LOCAL",
+    "PENDING_OUTBOX",
+    "DISPATCHING",
+    "DELIVERED",
+    "DEAD_LETTER",
+]
+LicenseTier = Literal["research_nc", "commercial_clean"]
+
+DEFAULT_MODEL_VERSION: str = "eqlizer-v7.0"
 
 
 class IdempotencyConflictError(ValueError):
     """Raised when an idempotency key is replayed with a mismatched business-intent hash."""
+
+
+class LockStateConflictError(ValueError):
+    """Raised when confirming a CRM lock upgrade whose underlying lock was already supervisor-resolved or expired."""
 
 STATE_NAMES: tuple[str, ...] = (
     "calm_cooperative",
@@ -123,6 +137,8 @@ class StagedCrmSpec:
     callback_sla_hours: float | None
     policy_eligibility_check_required: bool
     prior_lock_id: int | None = None
+    call_id: str = ""
+    borrower_token: str = ""
 
 
 @dataclass(frozen=True)

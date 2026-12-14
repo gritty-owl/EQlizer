@@ -1,5 +1,8 @@
 {
-  "n_train": 20538,
+  "stage": "stage_c_v5.1",
+  "n_train": 25594,
+  "n_train_base": 20538,
+  "n_train_ext": 5056,
   "n_val": 1580,
   "n_test": 1937,
   "n_test_en": 1217,
@@ -14,44 +17,44 @@
       0.0,
       0.0
     ],
-    "pre_ece_5class": 0.0993,
-    "post_ece_5class": 0.0993,
-    "pre_distress_brier": 0.042,
-    "post_distress_brier": 0.042,
-    "distress_temp": 1.1567,
-    "distress_bias": -0.7472,
-    "pre_bin_distress_brier": 0.0702,
-    "post_bin_distress_brier": 0.0651,
-    "val_bin_distress_pr_auc": 0.4322
+    "pre_ece_5class": 0.1623,
+    "post_ece_5class": 0.1623,
+    "pre_distress_brier": 0.05,
+    "post_distress_brier": 0.05,
+    "distress_temp": 0.5275,
+    "distress_bias": -0.7075,
+    "pre_bin_distress_brier": 0.1016,
+    "post_bin_distress_brier": 0.0683,
+    "val_bin_distress_pr_auc": 0.416
   },
   "onnx_path": "models/tier0_egemaps_fp32.onnx",
   "baseline_egemaps_ridge": {
-    "arousal_ccc": 0.557,
-    "valence_ccc": 0.3188,
-    "uar_5class": 0.4941
+    "arousal_ccc": 0.5577,
+    "valence_ccc": 0.3438,
+    "uar_5class": 0.4928
   },
   "tier0_egemaps_mlp_grl": {
-    "arousal_ccc": 0.6429,
-    "valence_ccc": 0.4796,
-    "uar_5class": 0.4033,
-    "uar_5class_cold": 0.4036,
+    "arousal_ccc": 0.6166,
+    "valence_ccc": 0.4797,
+    "uar_5class": 0.4862,
+    "uar_5class_traj": 0.4918,
     "uar_speaker_ci95": [
-      0.3629,
-      0.4365
+      0.3775,
+      0.5674
     ],
-    "binary_distress_pr_auc": 0.3682,
-    "binary_distress_auroc": 0.7754,
+    "binary_distress_pr_auc": 0.3697,
+    "binary_distress_auroc": 0.7966,
     "per_class_recall": {
-      "0": 0.8569,
-      "1": 0.2015,
-      "2": 0.6606,
-      "3": 0.0,
-      "4": 0.2973
+      "0": 0.7292,
+      "1": 0.291,
+      "2": 0.5792,
+      "3": 0.5161,
+      "4": 0.3153
     }
   },
   "iitkgp_hi_test": {
-    "uar_4class_leakfree": 0.4094,
-    "binary_distress_auroc": 0.7833,
-    "binary_distress_pr_auc": 0.5238
+    "uar_4class_leakfree": 0.4479,
+    "binary_distress_auroc": 0.7959,
+    "binary_distress_pr_auc": 0.5075
   }
 }

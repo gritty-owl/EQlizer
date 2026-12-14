@@ -1,0 +1,40 @@
+{
+  "split": "test",
+  "pstn_condition": "50pct_clean_28_36dB_50pct_noisy_8_16dB_g711_alaw",
+  "tau_distress": 0.55,
+  "tau_hi": 0.95,
+  "k_hits": 5,
+  "n_window": 7,
+  "quad_min_p_distress": 0.55,
+  "cusum_threshold": 0.0,
+  "cusum_drift": 0.35,
+  "cusum_prior": 0.12,
+  "max_norm_entropy": 0.94,
+  "entropy_abstain_floor": 0.03,
+  "n_distress_calls": 100,
+  "n_non_distress_calls": 100,
+  "call_level_distress_recall": 0.38,
+  "call_level_distress_recall_ci95": [
+    0.291,
+    0.4779
+  ],
+  "call_level_false_handoff_rate": 0.02,
+  "call_level_false_handoff_rate_ci95": [
+    0.0055,
+    0.07
+  ],
+  "premature_pre_onset_latch_rate": 0.02,
+  "premature_pre_onset_latch_rate_ci95": [
+    0.0055,
+    0.07
+  ],
+  "combined_non_distress_exposure_far": 0.02,
+  "combined_non_distress_exposure_far_ci95": [
+    0.0078,
+    0.0503
+  ],
+  "non_distress_reason_locks": 0,
+  "median_time_to_latch_sec": 6.53,
+  "uncertainty_abstention_rate": 0.0183,
+  "note": "50/50 clean+noisy G.711 A-law; excludes ambiguous IITKGP fear from non-distress; tracks all in-call latches with 95% Wilson CIs."
+}

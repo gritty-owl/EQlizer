@@ -1,35 +1,40 @@
 {
   "split": "test",
   "pstn_condition": "50pct_clean_28_36dB_50pct_noisy_8_16dB_g711_alaw",
-  "tau_distress": 0.325,
-  "tau_hi": 0.55,
-  "k_hits": 3,
-  "n_window": 5,
-  "quad_min_p_distress": 0.325,
+  "tau_distress": 0.55,
+  "tau_hi": 0.95,
+  "k_hits": 5,
+  "n_window": 7,
+  "quad_min_p_distress": 0.55,
+  "cusum_threshold": 0.0,
+  "cusum_drift": 0.35,
+  "cusum_prior": 0.12,
+  "max_norm_entropy": 0.94,
+  "entropy_abstain_floor": 0.03,
   "n_distress_calls": 30,
   "n_non_distress_calls": 30,
-  "call_level_distress_recall": 0.2,
+  "call_level_distress_recall": 0.3,
   "call_level_distress_recall_ci95": [
-    0.0951,
-    0.3731
+    0.1666,
+    0.4788
   ],
-  "call_level_false_handoff_rate": 0.1667,
+  "call_level_false_handoff_rate": 0.0,
   "call_level_false_handoff_rate_ci95": [
-    0.0734,
-    0.3356
+    0.0,
+    0.1135
   ],
-  "premature_pre_onset_latch_rate": 0.0667,
+  "premature_pre_onset_latch_rate": 0.0,
   "premature_pre_onset_latch_rate_ci95": [
-    0.0185,
-    0.2132
+    0.0,
+    0.1135
   ],
-  "combined_non_distress_exposure_far": 0.1167,
+  "combined_non_distress_exposure_far": 0.0,
   "combined_non_distress_exposure_far_ci95": [
-    0.0577,
-    0.2218
+    0.0,
+    0.0602
   ],
   "non_distress_reason_locks": 0,
-  "median_time_to_latch_sec": 4.38,
-  "uncertainty_abstention_rate": 0.0472,
+  "median_time_to_latch_sec": 4.32,
+  "uncertainty_abstention_rate": 0.0243,
   "note": "50/50 clean+noisy G.711 A-law; excludes ambiguous IITKGP fear from non-distress; tracks all in-call latches with 95% Wilson CIs."
 }

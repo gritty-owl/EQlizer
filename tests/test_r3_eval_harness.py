@@ -76,3 +76,26 @@ def test_iitkgp_curated_split_speaker_disjoint_and_gender_balanced() -> None:
     assert len(va_f_spks) == 1 and len(va_m_spks) == 1
     assert len(te_f_spks) == 2 and len(te_m_spks) == 2
     assert all(r.speaker_id.startswith("IITKGP_") for r in recs)
+
+
+def test_p0_stage1_calibration_no_unreachable_code_and_aligned_degrade() -> None:
+    import ast
+    from eval.degrade import degrade_g711_alaw_50_50
+
+    cal_path = Path(__file__).resolve().parents[1] / "eval" / "stage1_calibration.py"
+    tree = ast.parse(cal_path.read_text(encoding="utf-8"), filename=str(cal_path))
+    target_fns = {"run_part_b_val_ensemble_sweep", "run_v52_paired_bootstrap"}
+    found: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in target_fns:
+            found.add(node.name)
+            for idx, stmt in enumerate(node.body[:-1]):
+                assert not isinstance(stmt, ast.Return), f"Unreachable code after return in {node.name} at L{stmt.lineno}"
+    assert found == target_fns
+
+    t = np.linspace(0, 3.0, 24_000, dtype=np.float32)
+    pcm = (0.18 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+    w8_a, w16_a = degrade_g711_alaw_50_50(pcm, is_clean=False, rng=np.random.default_rng(99))
+    w8_b, w16_b = degrade_g711_alaw_50_50(pcm, is_clean=False, rng=np.random.default_rng(99))
+    assert w8_a.shape == (20_000,) and w16_a.shape == (40_000,)
+    assert np.array_equal(w8_a, w8_b) and np.array_equal(w16_a, w16_b)

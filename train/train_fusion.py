@@ -19,6 +19,78 @@ import torch.nn.functional as F
 from torch.autograd import Function
 
 
+from runtime.normaliser import build_egemaps_sanitizer_matrix
+
+
+def logit_adjusted_ce_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    log_priors: torch.Tensor,
+    mask: torch.Tensor,
+    tau_la: float = 0.85,
+    sample_weights: torch.Tensor | None = None,
+    label_smoothing: float = 0.03,
+) -> torch.Tensor:
+    """Menon et al. (ICLR 2021) Logit-Adjusted Cross-Entropy for balanced UAR optimization."""
+    m = mask.bool().reshape(-1)
+    if not torch.any(m):
+        return logits.sum() * 0.0
+    l_m = logits[m]
+    t_m = targets[m]
+    adj_logits = l_m + float(tau_la) * log_priors.to(l_m.device).unsqueeze(0)
+    ce = F.cross_entropy(adj_logits, t_m, reduction="none", label_smoothing=label_smoothing)
+    if sample_weights is not None:
+        w = sample_weights.reshape(-1)[m]
+        return (w * ce).sum() / w.sum().clamp(min=1e-6)
+    return ce.mean()
+
+
+def equal_opportunity_logit_gap_loss(
+    bin_logits: torch.Tensor,
+    bin_targets: torch.Tensor,
+    group_ids: torch.Tensor,
+    min_count: int = 3,
+) -> torch.Tensor:
+    """Differentiable Equal-Opportunity + Equal-FAR logit mean gap penalty across demographic groups."""
+    logits_1d = bin_logits.reshape(-1)
+    t_1d = bin_targets.reshape(-1).float()
+    g_1d = group_ids.reshape(-1).long()
+    valid = (t_1d >= 0.0) & (g_1d >= 0)
+    if not torch.any(valid):
+        return logits_1d.sum() * 0.0
+
+    pos_mask = valid & (t_1d >= 0.5)
+    neg_mask = valid & (t_1d < 0.5)
+    uniq_groups = torch.unique(g_1d[valid]).tolist()
+
+    pos_means: list[torch.Tensor] = []
+    neg_means: list[torch.Tensor] = []
+    for g in uniq_groups:
+        gm_pos = pos_mask & (g_1d == g)
+        if int(gm_pos.sum().item()) >= min_count:
+            pos_means.append(logits_1d[gm_pos].mean())
+        gm_neg = neg_mask & (g_1d == g)
+        if int(gm_neg.sum().item()) >= min_count:
+            neg_means.append(logits_1d[gm_neg].mean())
+
+    loss = logits_1d.sum() * 0.0
+    if len(pos_means) >= 2:
+        pairs_p = [
+            (pos_means[i] - pos_means[j]) ** 2
+            for i in range(len(pos_means))
+            for j in range(i + 1, len(pos_means))
+        ]
+        loss = loss + torch.stack(pairs_p).mean()
+    if len(neg_means) >= 2:
+        pairs_n = [
+            (neg_means[i] - neg_means[j]) ** 2
+            for i in range(len(neg_means))
+            for j in range(i + 1, len(neg_means))
+        ]
+        loss = loss + 0.5 * torch.stack(pairs_n).mean()
+    return loss
+
+
 class _GradReverseFn(Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, lam: float) -> torch.Tensor:
@@ -181,6 +253,73 @@ class HindiEmotionAuxHead(nn.Module):
         return self.head(z)
 
 
+class TeacherEmbedProjector(nn.Module):
+    """Train-time-only student bottleneck -> SSL teacher embedding projector (dropped before ONNX)."""
+
+    def __init__(self, bottleneck_dim: int, teacher_dim: int = 1024) -> None:
+        super().__init__()
+        hidden = max(bottleneck_dim * 2, 256)
+        self.net = nn.Sequential(
+            nn.Linear(bottleneck_dim, hidden),
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+            nn.Linear(hidden, teacher_dim),
+        )
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        return F.normalize(self.net(z), p=2, dim=-1)
+
+
+class TeacherADVHead(nn.Module):
+    """Train-time-only [Arousal, Dominance, Valence] teacher distillation head (dropped before ONNX)."""
+
+    def __init__(self, bottleneck_dim: int) -> None:
+        super().__init__()
+        self.head = nn.Linear(bottleneck_dim, 3)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        return torch.tanh(self.head(z))
+
+
+def cosine_distill_loss(
+    pred_emb_norm: torch.Tensor,
+    target_emb_norm: torch.Tensor,
+    sample_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Cosine similarity distillation loss (1 - cos_sim) between normalized student & teacher embeddings."""
+    cos = (pred_emb_norm * target_emb_norm).sum(dim=-1)
+    loss = 1.0 - cos
+    if sample_weights is not None:
+        w = sample_weights.reshape(-1)
+        return (w * loss).sum() / w.sum().clamp(min=1e-6)
+    return loss.mean()
+
+
+def kl_distill_5cls_loss(
+    student_logits: torch.Tensor,
+    teacher_probs: torch.Tensor,
+    mask: torch.Tensor,
+    temp: float = 2.0,
+    sample_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Temperature-scaled Hinton KL distillation onto student 5-class logits (zeros on masked rows)."""
+    m = mask.bool().reshape(-1)
+    if not torch.any(m):
+        return student_logits.sum() * 0.0
+    sl = student_logits[m] / float(temp)
+    tp = teacher_probs[m].clamp(min=1e-6)
+    tp = tp / tp.sum(dim=-1, keepdim=True)
+    if temp != 1.0:
+        tp = torch.pow(tp, 1.0 / float(temp))
+        tp = tp / tp.sum(dim=-1, keepdim=True)
+    log_p = F.log_softmax(sl, dim=-1)
+    kl = F.kl_div(log_p, tp, reduction="none").sum(dim=-1).clamp(min=0.0) * (float(temp) ** 2)
+    if sample_weights is not None:
+        w = sample_weights.reshape(-1)[m]
+        return (w * kl).sum() / w.sum().clamp(min=1e-6)
+    return kl.mean()
+
+
 def binary_distress_loss(
     bin_logits: torch.Tensor,
     bin_targets: torch.Tensor,
@@ -200,6 +339,35 @@ def binary_distress_loss(
     if sample_weights is not None:
         w = w * sample_weights.reshape(-1)[valid]
     return (w * bce).sum() / w.sum().clamp(min=1e-6)
+
+
+def top_hard_neg_pauc_loss(
+    bin_logits: torch.Tensor,
+    bin_targets: torch.Tensor,
+    top_frac: float = 0.12,
+    margin: float = 1.25,
+    sample_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pairwise partial-AUC ranking loss against the top hardest non-distress examples per batch."""
+    logits_1d = bin_logits.reshape(-1).float()
+    t_1d = bin_targets.reshape(-1).float()
+    pos_m = t_1d >= 0.50
+    neg_m = (t_1d >= 0.0) & (t_1d < 0.25)
+    n_pos = int(pos_m.sum().item())
+    n_neg = int(neg_m.sum().item())
+    if n_pos == 0 or n_neg < 2:
+        return logits_1d.sum() * 0.0
+
+    l_pos = logits_1d[pos_m]
+    l_neg = logits_1d[neg_m]
+    k_hard = max(2, min(n_neg, int(math.ceil(n_neg * float(top_frac)))))
+    hard_neg, _ = torch.topk(l_neg, k=k_hard, largest=True, sorted=False)
+    diff = l_pos.unsqueeze(1) - hard_neg.unsqueeze(0)
+    pair_loss = F.softplus(float(margin) - diff)
+    if sample_weights is not None:
+        w_pos = sample_weights.reshape(-1)[pos_m].float().clamp(min=0.1)
+        return (pair_loss.mean(dim=1) * w_pos).sum() / w_pos.sum().clamp(min=1e-6)
+    return pair_loss.mean()
 
 
 def spec_augment_logmel(
@@ -224,8 +392,19 @@ def spec_augment_logmel(
 class Tier0EGemapsMLP(nn.Module):
     """Tier-0 fast CPU model: 93-d Prior-Clamped Dual-Stream eGeMAPS -> A/V + 5 states + Binary Distress."""
 
-    def __init__(self, in_dim: int = 93, bottleneck_dim: int = 128, n_classes: int = 5) -> None:
+    def __init__(
+        self,
+        in_dim: int = 93,
+        bottleneck_dim: int = 128,
+        n_classes: int = 5,
+        sanitize_features: bool = False,
+    ) -> None:
         super().__init__()
+        self.sanitize_features = bool(sanitize_features)
+        self.register_buffer(
+            "sanitizer_mat",
+            torch.from_numpy(build_egemaps_sanitizer_matrix(in_dim)),
+        )
         self.in_proj = nn.Sequential(
             nn.LayerNorm(in_dim),
             nn.Linear(in_dim, 192),
@@ -250,7 +429,8 @@ class Tier0EGemapsMLP(nn.Module):
     def forward_with_bottleneck(
         self, egemaps_93: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        h = self.in_proj(egemaps_93)
+        x_in = F.linear(egemaps_93, self.sanitizer_mat) if self.sanitize_features else egemaps_93
+        h = self.in_proj(x_in)
         h = h + self.glu_drop(self.glu_val(h) * torch.sigmoid(self.glu_gate(h)))
         z = self.out_proj(h)
         av = torch.tanh(self.av_head(z))
@@ -630,22 +810,22 @@ class _SEBlock2d(nn.Module):
 
 
 class _SEResBlock2d(nn.Module):
-    """Depthwise-Separable 2D Conv block with Squeeze-Excitation & residual shortcut."""
+    """Depthwise-Separable 2D Conv block with Squeeze-Excitation, GroupNorm & residual shortcut."""
 
     def __init__(self, in_c: int, out_c: int, stride: tuple[int, int] = (2, 2)) -> None:
         super().__init__()
         self.conv = nn.Sequential(
             nn.Conv2d(in_c, in_c, kernel_size=3, stride=stride, padding=1, groups=in_c, bias=False),
-            nn.BatchNorm2d(in_c),
+            nn.GroupNorm(8, in_c),
             nn.GELU(),
             nn.Conv2d(in_c, out_c, kernel_size=1, bias=False),
-            nn.BatchNorm2d(out_c),
+            nn.GroupNorm(8, out_c),
         )
         self.se = _SEBlock2d(out_c, reduction=8)
         self.skip = (
             nn.Sequential(
                 nn.Conv2d(in_c, out_c, kernel_size=1, stride=stride, bias=False),
-                nn.BatchNorm2d(out_c),
+                nn.GroupNorm(8, out_c),
             )
             if (in_c != out_c or stride != (1, 1))
             else nn.Identity()
@@ -657,9 +837,9 @@ class _SEResBlock2d(nn.Module):
 
 
 class DualBranchAcousticNet(nn.Module):
-    """Native 8 kHz Dual-Branch v2 Acoustic Model:
-    - Branch A: Residual Gated eGeMAPS (93-d)
-    - Branch B: 3-ch [Log-Mel, Delta, Delta-Delta] SE-ResNet + BiGRU + 4-head Attentive Stats Pool
+    """Native 8 kHz Dual-Branch v4 Acoustic Model:
+    - Branch A: Residual Gated eGeMAPS (93-d, optional pitch-relative/codec sanitizer)
+    - Branch B: 3-ch [Log-Mel, PCEN, PCEN Delta] GroupNorm SE-ResNet + BiGRU + Concat 4-head Attentive Stats Pool
     - Gated Cross-Modal Fusion -> A/V + 5-state + Calibrated Binary Distress Head.
     """
 
@@ -669,13 +849,19 @@ class DualBranchAcousticNet(nn.Module):
         in_mel_channels: int = 3,
         bottleneck_dim: int = 160,
         n_classes: int = 5,
+        sanitize_features: bool = False,
     ) -> None:
         super().__init__()
         self.in_mel_channels = in_mel_channels
+        self.sanitize_features = bool(sanitize_features)
+        self.register_buffer(
+            "sanitizer_mat",
+            torch.from_numpy(build_egemaps_sanitizer_matrix(egemaps_dim)),
+        )
         # Branch B: [B, C, 64, 251] -> [B, 128, 4, 32]
         self.spec_cnn = nn.Sequential(
             nn.Conv2d(in_mel_channels, 32, kernel_size=3, stride=(2, 2), padding=1, bias=False),
-            nn.BatchNorm2d(32),
+            nn.GroupNorm(8, 32),
             nn.GELU(),
             _SEResBlock2d(32, 64, stride=(2, 2)),
             _SEResBlock2d(64, 96, stride=(2, 2)),
@@ -690,9 +876,10 @@ class DualBranchAcousticNet(nn.Module):
         )
         self.spec_gru = nn.GRU(128, 64, num_layers=1, batch_first=True, bidirectional=True)
         self.spec_attn = nn.Sequential(nn.Linear(128, 64), nn.Tanh(), nn.Linear(64, 4))
+        # Concatenate all 4 attention heads' mean + std: 4 * 128 * 2 = 1024 -> 128
         self.spec_proj = nn.Sequential(
-            nn.LayerNorm(256),
-            nn.Linear(256, 128),
+            nn.LayerNorm(1024),
+            nn.Linear(1024, 128),
             nn.GELU(),
             nn.Dropout(0.25),
         )
@@ -735,15 +922,16 @@ class DualBranchAcousticNet(nn.Module):
         bsz, ch, fr, tm = f.shape
         f_seq = self.freq_proj(f.permute(0, 3, 1, 2).reshape(bsz, tm, ch * fr))  # [B, T', 128]
         h_seq, _ = self.spec_gru(f_seq)  # [B, T', 128]
-        # Multi-head attentive statistics pooling (4 heads)
+        # Multi-head attentive statistics pooling (4 heads concatenated!)
         w = torch.softmax(self.spec_attn(h_seq), dim=1)  # [B, T', 4]
         mean = torch.einsum("bth,btc->bhc", w, h_seq)  # [B, 4, 128]
         diff = h_seq.unsqueeze(2) - mean.unsqueeze(1)  # [B, T', 4, 128]
         var = (w.unsqueeze(-1) * (diff * diff)).sum(dim=1)  # [B, 4, 128]
         std = torch.sqrt(torch.clamp(var, min=1e-6))
-        z_b = self.spec_proj(torch.cat([mean.mean(dim=1), std.mean(dim=1)], dim=-1))
+        z_b = self.spec_proj(torch.cat([mean.reshape(bsz, -1), std.reshape(bsz, -1)], dim=-1))
 
-        ea = self.eg_in(egemaps_93)
+        x_eg = F.linear(egemaps_93, self.sanitizer_mat) if self.sanitize_features else egemaps_93
+        ea = self.eg_in(x_eg)
         ea = ea + self.eg_drop(self.eg_val(ea) * torch.sigmoid(self.eg_gate(ea)))
         z_a = self.eg_out(ea)
 
@@ -763,7 +951,7 @@ class DualBranchAcousticNet(nn.Module):
         return av, probs, p_dis
 
 
-def export_dual_branch_onnx(model: DualBranchAcousticNet, out_path: str | Path) -> Path:
+def export_dual_branch_onnx(model: nn.Module, out_path: str | Path) -> Path:
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     m_cpu = model.eval().cpu()
@@ -781,3 +969,229 @@ def export_dual_branch_onnx(model: DualBranchAcousticNet, out_path: str | Path) 
             dynamo=False,
         )
     return out
+
+
+class _ExplicitMHSA(nn.Module):
+    """Explicit ONNX-friendly Multi-Head Self-Attention (zero sdpa export ambiguity)."""
+
+    def __init__(self, d_model: int, n_heads: int = 4, dropout: float = 0.15) -> None:
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.d_model // self.n_heads
+        self.scale = 1.0 / math.sqrt(self.head_dim)
+        self.qkv = nn.Linear(self.d_model, 3 * self.d_model)
+        self.out_proj = nn.Linear(self.d_model, self.d_model)
+        self.attn_drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        bsz, seq_len, _ = x.shape
+        qkv = self.qkv(x).reshape(bsz, seq_len, 3, self.n_heads, self.head_dim)
+        q = qkv[:, :, 0].permute(0, 2, 1, 3)  # [B, H, T, Dh]
+        k = qkv[:, :, 1].permute(0, 2, 1, 3)
+        v = qkv[:, :, 2].permute(0, 2, 1, 3)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        attn = self.attn_drop(torch.softmax(scores, dim=-1))
+        ctx = torch.matmul(attn, v).permute(0, 2, 1, 3).reshape(bsz, seq_len, self.d_model)
+        return self.out_proj(ctx)
+
+
+class _ConformerBlock(nn.Module):
+    """Macaron Conformer block: half-FFN -> MHSA -> GLU-DWConv -> half-FFN -> LayerNorm."""
+
+    def __init__(
+        self,
+        d_model: int = 256,
+        n_heads: int = 4,
+        conv_kernel: int = 15,
+        dropout: float = 0.15,
+    ) -> None:
+        super().__init__()
+        self.ff1 = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, d_model * 4),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 4, d_model),
+            nn.Dropout(dropout),
+        )
+        self.ln_attn = nn.LayerNorm(d_model)
+        self.attn = _ExplicitMHSA(d_model, n_heads=n_heads, dropout=dropout)
+        self.attn_drop = nn.Dropout(dropout)
+        self.ln_conv = nn.LayerNorm(d_model)
+        self.conv_mod = nn.Sequential(
+            nn.Conv1d(d_model, d_model * 2, kernel_size=1),
+            nn.GLU(dim=1),
+            nn.Conv1d(
+                d_model,
+                d_model,
+                kernel_size=conv_kernel,
+                padding=conv_kernel // 2,
+                groups=d_model,
+                bias=False,
+            ),
+            nn.GroupNorm(8, d_model),
+            nn.SiLU(),
+            nn.Conv1d(d_model, d_model, kernel_size=1),
+            nn.Dropout(dropout),
+        )
+        self.ff2 = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, d_model * 4),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 4, d_model),
+            nn.Dropout(dropout),
+        )
+        self.ln_out = nn.LayerNorm(d_model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + 0.5 * self.ff1(x)
+        x = x + self.attn_drop(self.attn(self.ln_attn(x)))
+        xc = self.ln_conv(x).transpose(1, 2)
+        x = x + self.conv_mod(xc).transpose(1, 2)
+        return self.ln_out(x + 0.5 * self.ff2(x))
+
+
+class SpecConformerDualBranchNet(nn.Module):
+    """v6.0 High-Capacity 8 kHz Dual-Branch Acoustic Model (~20 ms CPU FP32 ONNX):
+    - Branch B: Multi-scale 2D SE-ResNet stem (8 sub-bands x 63 frames) + 4-layer Macaron
+      Conformer (`d=256`) + 4-head Concatenated Attentive Statistics Pooling.
+    - Branch A: Sanitized 93-d eGeMAPS Residual Gated GLU MLP.
+    - Task-Decoupled Adapters: separate 5-class & low-FPR binary distress adapters on shared bottleneck.
+    """
+
+    def __init__(
+        self,
+        egemaps_dim: int = 93,
+        in_mel_channels: int = 3,
+        d_model: int = 256,
+        n_layers: int = 4,
+        bottleneck_dim: int = 256,
+        n_classes: int = 5,
+        sanitize_features: bool = True,
+        dropout: float = 0.20,
+    ) -> None:
+        super().__init__()
+        self.in_mel_channels = in_mel_channels
+        self.d_model = int(d_model)
+        self.bottleneck_dim = int(bottleneck_dim)
+        self.sanitize_features = bool(sanitize_features)
+        self.register_buffer(
+            "sanitizer_mat",
+            torch.from_numpy(build_egemaps_sanitizer_matrix(egemaps_dim)),
+        )
+
+        # Branch B: [B, C, 64, 251] -> [B, 192, 8, 63]
+        self.spec_stem = nn.Sequential(
+            nn.Conv2d(in_mel_channels, 64, kernel_size=3, stride=(2, 2), padding=1, bias=False),
+            nn.GroupNorm(8, 64),
+            nn.GELU(),
+            _SEResBlock2d(64, 128, stride=(2, 2)),
+            _SEResBlock2d(128, 192, stride=(2, 1)),
+        )
+        self.freq_proj = nn.Sequential(
+            nn.Linear(192 * 8, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.pos_enc = nn.Parameter(torch.zeros(1, 63, d_model))
+        nn.init.trunc_normal_(self.pos_enc, std=0.02)
+        self.conformer_blocks = nn.ModuleList(
+            [_ConformerBlock(d_model=d_model, n_heads=4, conv_kernel=15, dropout=0.15) for _ in range(n_layers)]
+        )
+        self.spec_attn = nn.Sequential(nn.Linear(d_model, 64), nn.Tanh(), nn.Linear(64, 4))
+        self.spec_proj = nn.Sequential(
+            nn.LayerNorm(4 * d_model * 2),
+            nn.Linear(4 * d_model * 2, d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+
+        # Branch A: Sanitized 93-d eGeMAPS Residual Gated GLU MLP
+        self.eg_in = nn.Sequential(
+            nn.LayerNorm(egemaps_dim),
+            nn.Linear(egemaps_dim, 256),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.eg_val = nn.Linear(256, 256)
+        self.eg_gate = nn.Linear(256, 256)
+        self.eg_drop = nn.Dropout(0.15)
+        self.eg_out = nn.Sequential(
+            nn.Linear(256, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+        )
+
+        # Gated Cross-Modal Fusion -> z [B, bottleneck_dim]
+        self.fuse_gate = nn.Linear(d_model * 2, d_model)
+        self.fusion = nn.Sequential(
+            nn.Linear(d_model * 3, bottleneck_dim),
+            nn.LayerNorm(bottleneck_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+
+        # Task-decoupled output adapters + heads
+        self.av_head = nn.Linear(bottleneck_dim, 2)
+        self.cls_adapter = nn.Sequential(
+            nn.Linear(bottleneck_dim, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+            nn.Dropout(0.15),
+        )
+        self.cls_head = nn.Linear(128, n_classes)
+        self.distress_adapter = nn.Sequential(
+            nn.Linear(bottleneck_dim, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+            nn.Dropout(0.15),
+        )
+        self.distress_head = nn.Linear(128, 1)
+
+        self.register_buffer("temperature", torch.tensor(1.0, dtype=torch.float32))
+        self.register_buffer("distress_temp", torch.tensor(1.0, dtype=torch.float32))
+        self.register_buffer("distress_bias", torch.tensor(0.0, dtype=torch.float32))
+
+    def forward_with_bottleneck(
+        self,
+        egemaps_93: torch.Tensor,
+        logmel_8k: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        f = self.spec_stem(logmel_8k)  # [B, 192, 8, 63]
+        bsz, ch, fr, tm = f.shape
+        x_seq = self.freq_proj(f.permute(0, 3, 1, 2).reshape(bsz, tm, ch * fr))
+        x_seq = x_seq + self.pos_enc[:, :tm, :]
+        for blk in self.conformer_blocks:
+            x_seq = blk(x_seq)
+
+        w = torch.softmax(self.spec_attn(x_seq), dim=1)  # [B, T', 4]
+        mean = torch.einsum("bth,btc->bhc", w, x_seq)  # [B, 4, D]
+        diff = x_seq.unsqueeze(2) - mean.unsqueeze(1)  # [B, T', 4, D]
+        var = (w.unsqueeze(-1) * (diff * diff)).sum(dim=1)
+        std = torch.sqrt(torch.clamp(var, min=1e-6))
+        z_b = self.spec_proj(torch.cat([mean.reshape(bsz, -1), std.reshape(bsz, -1)], dim=-1))
+
+        x_eg = F.linear(egemaps_93, self.sanitizer_mat) if self.sanitize_features else egemaps_93
+        ea = self.eg_in(x_eg)
+        ea = ea + self.eg_drop(self.eg_val(ea) * torch.sigmoid(self.eg_gate(ea)))
+        z_a = self.eg_out(ea)
+
+        g = torch.sigmoid(self.fuse_gate(torch.cat([z_a, z_b], dim=-1)))
+        z = self.fusion(torch.cat([z_a * g, z_b * (1.0 - g), z_a + z_b], dim=-1))
+
+        av = torch.tanh(self.av_head(z))
+        cls_logits = self.cls_head(self.cls_adapter(z))
+        distress_logit = self.distress_head(self.distress_adapter(z))
+        return av, cls_logits, distress_logit, z
+
+    def forward(
+        self, egemaps_93: torch.Tensor, logmel_8k: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        av, cls_logits, distress_logit, _ = self.forward_with_bottleneck(egemaps_93, logmel_8k)
+        probs = torch.softmax(cls_logits / self.temperature.clamp(min=0.1), dim=-1)
+        p_dis = torch.sigmoid(distress_logit / self.distress_temp.clamp(min=0.1) + self.distress_bias)
+        return av, probs, p_dis

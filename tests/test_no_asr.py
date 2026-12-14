@@ -26,6 +26,11 @@ FORBIDDEN_ROOT_MODULES: frozenset[str] = frozenset(
         "httpx",
         "aiohttp",
         "urllib3",
+        "torch",
+        "socket",
+        "subprocess",
+        "http",
+        "urllib",
     }
 )
 
@@ -47,6 +52,18 @@ def test_runtime_has_zero_asr_or_network_imports() -> None:
                 root_mod = node.module.split(".")[0].lower()
                 if root_mod in FORBIDDEN_ROOT_MODULES:
                     violations.append(f"{path.name}:L{node.lineno} imports from {node.module}")
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                is_import_mod = (
+                    (isinstance(fn, ast.Attribute) and fn.attr == "import_module")
+                    or (isinstance(fn, ast.Name) and fn.id == "__import__")
+                )
+                if is_import_mod and node.args:
+                    arg0 = node.args[0]
+                    if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                        root_mod = arg0.value.split(".")[0].lower()
+                        if root_mod in FORBIDDEN_ROOT_MODULES:
+                            violations.append(f"{path.name}:L{node.lineno} dynamic import of {arg0.value}")
 
     assert not violations, "Forbidden ASR/LLM/network imports in runtime/:\n" + "\n".join(violations)
 

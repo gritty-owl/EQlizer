@@ -57,6 +57,11 @@ class PriorClampedNormaliser:
         self._mu_ewma = self.priors.mu_pop[self._anat_idx].astype(np.float32).copy()
         self._voiced_steps: int = 0
 
+    def reset(self) -> None:
+        """Reset speaker-adapted EWMA state back to population priors (DPDP §6(4) RAM flush)."""
+        self._mu_ewma = self.priors.mu_pop[self._anat_idx].astype(np.float32).copy()
+        self._voiced_steps = 0
+
     @property
     def output_dim(self) -> int:
         return len(self.priors.mu_pop) + len(self._anat_idx)
@@ -92,6 +97,39 @@ class PriorClampedNormaliser:
         # Dual-stream concatenation: 88-d (bounded anat + global pathology) + 5-d (raw global anat) = 93-d
         z_global_anat = z_global[self._anat_idx]
         return np.concatenate([z_out, z_global_anat], axis=0).astype(np.float32)
+
+
+# Indices zeroed in v4 sanitizer:
+# - 12..19: absolute loudness percentiles/slopes (1.54 sigma shift under AMR-NB 4.75k & mic-gain sensitive)
+# - 30, 31: jitter (r=0.28 under G.711 A-law)
+# - 87: equivalentSoundLevel_dBp (mic-gain dependent)
+# - 88..92: raw global anatomical F0/loudness/F1-F3 shortcuts (cause gender/age F0 logit bias)
+SANITIZE_ZERO_INDICES: tuple[int, ...] = (
+    12, 13, 14, 15, 16, 17, 18, 19,
+    30, 31,
+    87,
+    88, 89, 90, 91, 92,
+)
+
+
+def build_egemaps_sanitizer_matrix(dim: int = 93) -> np.ndarray:
+    """Return [93, 93] linear sanitizer matrix matching sanitize_egemaps_93_np()."""
+    w = np.eye(dim, dtype=np.float32)
+    # Convert absolute F0 percentiles (2, 3, 4) into pitch-relative offsets by subtracting raw global F0 (88)
+    for idx in (2, 3, 4):
+        w[idx, 88] = -1.0
+    for idx in SANITIZE_ZERO_INDICES:
+        w[idx, :] = 0.0
+    return w
+
+
+_SANITIZER_MAT_93: np.ndarray = build_egemaps_sanitizer_matrix(93)
+
+
+def sanitize_egemaps_93_np(x: np.ndarray) -> np.ndarray:
+    """Apply pitch-relative & codec-robust sanitization to [..., 93] eGeMAPS vectors."""
+    arr = np.asarray(x, dtype=np.float32)
+    return (arr @ _SANITIZER_MAT_93.T).astype(np.float32)
 
 
 def transform_speaker_corpus(

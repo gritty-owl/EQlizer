@@ -25,6 +25,7 @@ from runtime.audio_dsp import (
     g711_alaw_codec,
     select_active_2_5s_window,
 )
+from runtime.loader import load_runtime_gate_config, load_runtime_stack
 from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
@@ -36,22 +37,10 @@ STATE_TO_IDX = {s: i for i, s in enumerate(STATE_NAMES)}
 
 
 def _load_deployed_gate_cfg(root: Path) -> GateConfig:
-    sweep_p = root / "eval" / "operating_point_sweep.json"
-    if sweep_p.exists():
-        d = json.loads(sweep_p.read_text(encoding="utf-8"))
-        sel = d.get("selected_val_operating_point", {})
-        if sel:
-            tau = float(sel.get("tau", 0.325))
-            return GateConfig(
-                tau_distress=tau,
-                tau_hi=float(sel.get("tau_hi", 0.55)),
-                k_hits=int(sel.get("k", 3)),
-                n_window=int(sel.get("n", 5)),
-                quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau, 0.25))),
-                max_norm_entropy=float(sel.get("max_norm_entropy", d.get("max_norm_entropy", 0.90))),
-                entropy_abstain_floor=float(sel.get("entropy_abstain_floor", d.get("entropy_abstain_floor", 0.03))),
-            )
-    return GateConfig()
+    return load_runtime_gate_config(
+        root / "models",
+        fallback_sweep_json=root / "eval" / "operating_point_sweep.json",
+    )
 
 
 def _load_indian_eval_rows(root: Path) -> list[dict]:
@@ -150,11 +139,19 @@ def run_indian_eval(root: Path) -> dict:
     gate_cfg = _load_deployed_gate_cfg(root)
     deployed_tau = float(gate_cfg.tau_distress)
 
-    priors_d = np.load(root / "models" / "priors_egemaps_8k.npz")
-    priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    t0_pred = OnnxTier0Predictor(root / "models" / "tier0_egemaps_fp32.onnx", n_threads=2)
-    db_pred = OnnxDualBranchPredictor(root / "models" / "dual_branch_fp32.onnx", n_threads=2)
-    ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
+    mdir = root / "models"
+    if (mdir / "dual_branch_fp32.onnx").exists() and (mdir / "ensemble_config.json").exists():
+        stack = load_runtime_stack(mdir, n_threads=2)
+        priors = stack.priors
+        db_pred = stack.predictor
+        ext = stack.egemaps_extractor
+        gate_cfg = stack.gate_cfg
+    else:
+        priors_d = np.load(mdir / "priors_egemaps_8k.npz")
+        priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
+        db_pred = OnnxDualBranchPredictor(mdir / "dual_branch_fp32.onnx", n_threads=2)
+        ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
+    t0_pred = OnnxTier0Predictor(mdir / "tier0_egemaps_fp32.onnx", n_threads=2)
     use_amr = has_amrnb_encoder()
     rng = np.random.default_rng(2026)
 
@@ -328,11 +325,18 @@ def run_indian_eval(root: Path) -> dict:
                 ),
             }
 
-        model_label = (
-            "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble"
-            if getattr(db_pred, "has_gbdt_ensemble", False)
-            else "dual_branch_fp32.onnx"
-        )
+        ssl_name = getattr(db_pred, "ssl_onnx_name", None) or "ssl_pstn_6l_fp32.onnx"
+        aux_name = getattr(db_pred, "aux_db_onnx_name", None) or "dual_branch_stage_c_fp32.onnx"
+        if getattr(db_pred, "has_ssl_specialist", False) and getattr(db_pred, "has_gbdt_ensemble", False):
+            model_label = f"dual_branch_fp32.onnx + {ssl_name} + egemaps_gbdt_onnx_ensemble"
+        elif getattr(db_pred, "has_ssl_specialist", False):
+            model_label = f"dual_branch_fp32.onnx + {ssl_name}"
+        elif getattr(db_pred, "has_aux_dual_branch", False) and getattr(db_pred, "has_gbdt_ensemble", False):
+            model_label = f"dual_branch_fp32.onnx + {aux_name} + egemaps_gbdt_onnx_ensemble"
+        elif getattr(db_pred, "has_gbdt_ensemble", False):
+            model_label = "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble"
+        else:
+            model_label = "dual_branch_fp32.onnx"
         cond_results[cond] = {
             "n_clips": len(rows),
             "n_speakers": int(len(np.unique(spk_a))),

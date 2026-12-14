@@ -28,13 +28,20 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 from eval.call_sim import crossfade_concat, degrade_pstn_mix_8k, is_unambiguous_distress_row
-from eval.degrade import add_modulated_babble_noise, apply_amrnb_codec_8k, has_amrnb_encoder
+from eval.degrade import (
+    add_modulated_babble_noise,
+    apply_amrnb_codec_8k,
+    degrade_g711_alaw_50_50,
+    has_amrnb_encoder,
+)
 from eval.metrics import compute_bfsi_roi_economics, unweighted_average_recall, wilson_binomial_ci_95
 from runtime.audio_dsp import (
     SR_8K,
     apply_telephony_bandpass_8k,
+    extract_logmel_deltas_8k,
     g711_alaw_codec,
     sanitize_headroom_8k,
+    select_active_2_5s_window,
 )
 from runtime.audit_store import DPDPAuditStore
 from runtime.model_onnx import OnnxDualBranchPredictor
@@ -145,8 +152,8 @@ def run_part_a_paired_bootstrap(
     en_tr = (splits == "train") & (corpora != "IITKGP-SEHSC")
     en_te = (splits == "test") & (corpora != "IITKGP-SEHSC")
 
-    X_tr_traj = transform_speaker_corpus(X_raw[en_tr], spks[en_tr], priors, simulate_call_resets=True, seed=42)
-    X_te_traj = transform_speaker_corpus(X_raw[en_te], spks[en_te], priors, simulate_call_resets=False, seed=42)
+    X_tr_traj = transform_speaker_corpus(X_raw[en_tr], spks[en_tr], priors, simulate_call_resets=True, reset_prob=0.25, seed=42)
+    X_te_traj = transform_speaker_corpus(X_raw[en_te], spks[en_te], priors, simulate_call_resets=True, reset_prob=0.25, seed=456)
     X_te_cold = np.stack([PriorClampedNormaliser(priors).transform(x, is_voiced=True) for x in X_raw[en_te]], axis=0)
 
     logreg = LogisticRegression(max_iter=1000, class_weight="balanced").fit(X_tr_traj, y_cls[en_tr])
@@ -289,7 +296,7 @@ def run_part_b_val_ensemble_sweep(
     va_f_dis = va_en & (y_cls[va] == 4) & (genders[va] == "female")
 
     X_va_cold = np.stack([PriorClampedNormaliser(priors).transform(x, is_voiced=True) for x in X_raw[va]], axis=0)
-    X_va_traj = transform_speaker_corpus(X_raw[va], spks[va], priors, simulate_call_resets=False, seed=42)
+    X_va_traj = transform_speaker_corpus(X_raw[va], spks[va], priors, simulate_call_resets=True, reset_prob=0.25, seed=123)
 
     p_nn_c, pb_nn_c, p_g5_c, pb_gb_c = _run_nn_gbdt_arrays(root / "models", X_va_cold, M_all[va])
     p_nn_t, pb_nn_t, p_g5_t, pb_gb_t = _run_nn_gbdt_arrays(root / "models", X_va_traj, M_all[va])
@@ -379,6 +386,180 @@ def run_part_b_val_ensemble_sweep(
         "top5_bin": bin_candidates[:5],
         "all_cls_count": len(cls_candidates),
         "all_bin_count": len(bin_candidates),
+    }
+
+
+def run_v52_paired_bootstrap(
+    root: Path,
+    rows: list[dict],
+    X_raw: np.ndarray,
+    M_all: np.ndarray,
+    priors: NormaliserPriors,
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> dict:
+    """Reproducible 2,000-draw paired speaker-cluster bootstrap for promoted ensemble on EN test (18 unseen speakers)."""
+    import onnxruntime as ort
+
+    models_dir = root / "models"
+    splits = np.array([r["split"] for r in rows])
+    corpora = np.array([r["corpus"] for r in rows])
+    spks = np.array([r["speaker_id"] for r in rows])
+    y_cls = np.array([int(r["state_idx"]) for r in rows], dtype=np.int64)
+
+    en_tr = (splits == "train") & (corpora != "IITKGP-SEHSC")
+    en_te = (splits == "test") & (corpora != "IITKGP-SEHSC")
+    en_te_idx = np.flatnonzero(en_te)
+
+    X_tr_traj = transform_speaker_corpus(X_raw[en_tr], spks[en_tr], priors, simulate_call_resets=True, reset_prob=0.25, seed=42)
+    X_te_traj = transform_speaker_corpus(X_raw[en_te], spks[en_te], priors, simulate_call_resets=True, reset_prob=0.25, seed=456)
+    X_te_cold = np.stack([PriorClampedNormaliser(priors).transform(x, is_voiced=True) for x in X_raw[en_te]], axis=0)
+
+    logreg = LogisticRegression(max_iter=1000, class_weight="balanced").fit(X_tr_traj, y_cls[en_tr])
+    lr_cold_pred = logreg.predict(X_te_cold)
+    lr_traj_pred = logreg.predict(X_te_traj)
+
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = 4
+    s_base = ort.InferenceSession(str(models_dir / "dual_branch_fp32.onnx"), sess_options=so, providers=["CPUExecutionProvider"])
+    aux_path = models_dir / "dual_branch_stage_c_fp32.onnx"
+    s_aux = ort.InferenceSession(str(aux_path), sess_options=so, providers=["CPUExecutionProvider"]) if aux_path.exists() else None
+    v52_pred = OnnxDualBranchPredictor(models_dir / "dual_branch_fp32.onnx", n_threads=4)
+
+    n = len(en_te_idx)
+    p_base = np.zeros((n, 5), dtype=np.float64)
+    pb_base = np.zeros(n, dtype=np.float64)
+    p_aux = np.zeros((n, 5), dtype=np.float64)
+    pb_aux = np.zeros(n, dtype=np.float64)
+    p_v52 = np.zeros((n, 5), dtype=np.float64)
+    pb_v52 = np.zeros(n, dtype=np.float64)
+
+    use_ssl_v = bool(getattr(v52_pred, "has_ssl_specialist", False))
+    ext_v = OpenSmileEGemapsExtractor(SR_8K) if use_ssl_v else None
+    rng_ssl_v = np.random.default_rng(3026)
+    aligned_wav = False
+    for k, gi in enumerate(en_te_idx):
+        if use_ssl_v and ext_v is not None and Path(rows[gi]["wav_path"]).exists():
+            aligned_wav = True
+            w8_v, w16_v = degrade_g711_alaw_50_50(
+                _load_wav_8k(rows[gi]["wav_path"], apply_peak_norm=False),
+                is_clean=(k % 2 == 0),
+                rng=rng_ssl_v,
+            )
+            f88_v = np.nan_to_num(ext_v.extract(w8_v), nan=0.0)
+            n93_v = PriorClampedNormaliser(priors).transform(f88_v, is_voiced=True)
+            mel_v = extract_logmel_deltas_8k(w8_v)[None, :, :, :]
+            eg = n93_v.reshape(1, 93).astype(np.float32)
+            mel = mel_v.astype(np.float32)
+            _, _, p5_v, pb_v = v52_pred.predict_from_features(n93_v, mel_v[0], win_16k=w16_v)
+        else:
+            eg = X_te_cold[k : k + 1].astype(np.float32)
+            mel = M_all[gi : gi + 1].astype(np.float32)
+            w16_v = None
+            if use_ssl_v:
+                _, w16_v = degrade_g711_alaw_50_50(
+                    _load_wav_8k(rows[gi]["wav_path"], apply_peak_norm=False),
+                    is_clean=(k % 2 == 0),
+                    rng=rng_ssl_v,
+                )
+            _, _, p5_v, pb_v = v52_pred.predict_from_features(X_te_cold[k], M_all[gi], win_16k=w16_v)
+
+        o_b = s_base.run(None, {"egemaps_93": eg, "logmel_8k": mel})
+        p_base[k] = o_b[1][0]
+        pb_base[k] = float(o_b[2].reshape(-1)[0])
+        if s_aux is not None:
+            o_a = s_aux.run(None, {"egemaps_93": eg, "logmel_8k": mel})
+            p_aux[k] = o_a[1][0]
+            pb_aux[k] = float(o_a[2].reshape(-1)[0])
+        p_v52[k] = p5_v
+        pb_v52[k] = float(pb_v)
+
+    yt = y_cls[en_te]
+    yt_bin = (yt == 4).astype(np.int64)
+    te_spks = spks[en_te]
+    uniq_spk = np.unique(te_spks)
+    spk_idx = {s: np.flatnonzero(te_spks == s) for s in uniq_spk}
+
+    preds = {
+        "logreg_cold": lr_cold_pred,
+        "logreg_traj": lr_traj_pred,
+        "base_db_v41": p_base.argmax(-1),
+        "v52_ensemble": p_v52.argmax(-1),
+    }
+    bin_scores = {
+        "base_db_v41_bin": pb_base,
+        "v52_ensemble_bin": pb_v52,
+    }
+    if s_aux is not None:
+        preds["stage_c_db"] = p_aux.argmax(-1)
+        bin_scores["stage_c_db_bin"] = pb_aux
+
+    rng = np.random.default_rng(seed)
+    uar_boots: dict[str, list[float]] = {k: [] for k in preds}
+    pr_boots: dict[str, list[float]] = {k: [] for k in bin_scores}
+
+    for _ in range(n_boot):
+        sampled = rng.choice(uniq_spk, size=len(uniq_spk), replace=True)
+        idx = np.concatenate([spk_idx[s] for s in sampled])
+        yt_b = yt[idx]
+        yb_b = yt_bin[idx]
+        for k, pr in preds.items():
+            uar_boots[k].append(unweighted_average_recall(yt_b, pr[idx], 5)[0])
+        if len(np.unique(yb_b)) > 1:
+            for k, sc in bin_scores.items():
+                pr_boots[k].append(float(average_precision_score(yb_b, sc[idx])))
+
+    def _ci(vals: list[float]) -> list[float]:
+        return [round(float(np.percentile(vals, 2.5)), 4), round(float(np.percentile(vals, 97.5)), 4)]
+
+    def _paired(a: list[float], b: list[float]) -> dict:
+        d = np.array(a, dtype=np.float64) - np.array(b, dtype=np.float64)
+        p_two = min(1.0, 2.0 * min(float(np.mean(d <= 0.0)), float(np.mean(d >= 0.0))))
+        return {
+            "point_diff": round(float(np.mean(d)), 4),
+            "ci95": [round(float(np.percentile(d, 2.5)), 4), round(float(np.percentile(d, 97.5)), 4)],
+            "two_sided_p": round(p_two, 4),
+            "significant_at_0_05": bool(float(np.percentile(d, 2.5)) > 0.0 or float(np.percentile(d, 97.5)) < 0.0),
+        }
+
+    models_summary = {}
+    for k, pr in preds.items():
+        pt, per = unweighted_average_recall(yt, pr, 5)
+        models_summary[k] = {
+            "point_uar": round(pt, 4),
+            "ci95": _ci(uar_boots[k]),
+            "resigned_recall": round(float(per.get(3, 0.0)), 4),
+            "distressed_recall": round(float(per.get(4, 0.0)), 4),
+        }
+
+    bin_summary = {
+        k: {
+            "point_pr_auc": round(float(average_precision_score(yt_bin, sc)), 4),
+            "point_auroc": round(float(roc_auc_score(yt_bin, sc)), 4),
+            "pr_auc_ci95": _ci(pr_boots[k]),
+        }
+        for k, sc in bin_scores.items()
+    }
+
+    paired_uar = {
+        "v52_vs_logreg": _paired(uar_boots["v52_ensemble"], uar_boots["logreg_cold"]),
+        "v52_vs_logreg_traj": _paired(uar_boots["v52_ensemble"], uar_boots["logreg_traj"]),
+        "v52_vs_base_db": _paired(uar_boots["v52_ensemble"], uar_boots["base_db_v41"]),
+        "base_db_vs_logreg": _paired(uar_boots["base_db_v41"], uar_boots["logreg_cold"]),
+    }
+    if s_aux is not None:
+        paired_uar["v52_vs_stage_c_db"] = _paired(uar_boots["v52_ensemble"], uar_boots["stage_c_db"])
+
+    v52_pred.close()
+    return {
+        "n_clips_en_test": int(en_te.sum()),
+        "n_speakers_en_test": int(len(uniq_spk)),
+        "n_boot": n_boot,
+        "eval_normaliser_mode": "per_clip_cold_start_zero_cross_clip_leakage",
+        "branch_noise_alignment": "shared_waveform_aligned" if aligned_wav else "cached_features_no_ssl",
+        "models_5class_uar": models_summary,
+        "models_binary_distress": bin_summary,
+        "paired_delta_uar": paired_uar,
     }
 
 
@@ -479,27 +660,34 @@ def _stream_val_condition_worker(args: tuple[str, list[dict], str]) -> tuple[str
 
         store = DPDPAuditStore(":memory:")
         ctx = GateContext(call_id=spec["call_id"], borrower_token=spec["speaker_id"])
-        sess = StreamingSession(
-            ctx=ctx, audit_store=store, predictor=pred, egemaps_extractor=ext, normaliser_priors=priors, gate_cfg=cfg_raw, apply_dsp=False
-        )
         win_rows = []
-        for s in range(len(deg_pcm) // SR_8K):
-            out = sess.step_1s(deg_pcm[s * SR_8K : (s + 1) * SR_8K])
-            obs = out.observation
-            p_dis = float(obs.distress_prob) if obs.distress_prob is not None else float(obs.probs[4])
-            win_rows.append(
-                {
-                    "t_sec": float(obs.t_sec),
-                    "voiced_ratio": float(obs.voiced_ratio),
-                    "snr_db": float(obs.snr_db),
-                    "arousal": float(obs.arousal),
-                    "valence": float(obs.valence),
-                    "probs": obs.probs,
-                    "norm_ent": float(_normalized_entropy(obs.probs)),
-                    "p_distress": p_dis,
-                    "is_distress_win": bool(spec["call_type"] == "distress" and onset_sec is not None and obs.t_sec > onset_sec),
-                }
-            )
+        with StreamingSession(
+            ctx=ctx,
+            audit_store=store,
+            predictor=pred,
+            egemaps_extractor=ext,
+            normaliser_priors=priors,
+            gate_cfg=cfg_raw,
+            apply_dsp=False,
+            skip_inference_after_terminal_latch=False,
+        ) as sess:
+            for s in range(len(deg_pcm) // SR_8K):
+                out = sess.step_1s(deg_pcm[s * SR_8K : (s + 1) * SR_8K])
+                obs = out.observation
+                p_dis = float(obs.distress_prob) if obs.distress_prob is not None else float(obs.probs[4])
+                win_rows.append(
+                    {
+                        "t_sec": float(obs.t_sec),
+                        "voiced_ratio": float(obs.voiced_ratio),
+                        "snr_db": float(obs.snr_db),
+                        "arousal": float(obs.arousal),
+                        "valence": float(obs.valence),
+                        "probs": obs.probs,
+                        "norm_ent": float(_normalized_entropy(obs.probs)),
+                        "p_distress": p_dis,
+                        "is_distress_win": bool(spec["call_type"] == "distress" and onset_sec is not None and obs.t_sec > onset_sec),
+                    }
+                )
         store.close()
         call_records.append(
             {
@@ -692,7 +880,11 @@ def _eval_probe_o_wav(
     max_norm_entropy: float,
 ) -> dict:
     st = DPDPAuditStore(":memory:")
-    sess = StreamingSession(
+    abstain_streak = 0
+    latched_t = None
+    p_vals = []
+    ents = []
+    with StreamingSession(
         ctx=GateContext("PROBE-O", "SPK-O"),
         audit_store=st,
         predictor=pred,
@@ -700,25 +892,22 @@ def _eval_probe_o_wav(
         normaliser_priors=priors,
         gate_cfg=GateConfig(tau_distress=0.25, tau_hi=0.55, k_hits=5, n_window=7, max_norm_entropy=1.01),
         apply_dsp=False,
-    )
-    abstain_streak = 0
-    latched_t = None
-    p_vals = []
-    ents = []
-    for s in range(len(pcm) // SR_8K):
-        o = sess.step_1s(pcm[s * SR_8K : (s + 1) * SR_8K]).observation
-        p_d = float(o.distress_prob) if o.distress_prob is not None else float(o.probs[4])
-        ent = _normalized_entropy(o.probs)
-        p_vals.append(round(p_d, 4))
-        ents.append(round(ent, 4))
-        if o.voiced_ratio >= 0.15:
-            abstain_ent = ent > max_norm_entropy and p_d >= entropy_floor
-            if o.snr_db < 5.0 or abstain_ent:
-                abstain_streak += 1
-                if abstain_streak >= 8 and latched_t is None:
-                    latched_t = float(o.t_sec)
-            else:
-                abstain_streak = 0
+        skip_inference_after_terminal_latch=False,
+    ) as sess:
+        for s in range(len(pcm) // SR_8K):
+            o = sess.step_1s(pcm[s * SR_8K : (s + 1) * SR_8K]).observation
+            p_d = float(o.distress_prob) if o.distress_prob is not None else float(o.probs[4])
+            ent = _normalized_entropy(o.probs)
+            p_vals.append(round(p_d, 4))
+            ents.append(round(ent, 4))
+            if o.voiced_ratio >= 0.15:
+                abstain_ent = ent > max_norm_entropy and p_d >= entropy_floor
+                if o.snr_db < 5.0 or abstain_ent:
+                    abstain_streak += 1
+                    if abstain_streak >= 8 and latched_t is None:
+                        latched_t = float(o.t_sec)
+                else:
+                    abstain_streak = 0
     st.close()
     return {
         "entropy_floor": entropy_floor,
@@ -782,8 +971,16 @@ def _collect_call_traces_with_dir(
             pcm = crossfade_concat(clips, fade_ms=fade_ms, sr=SR_8K)
             store = DPDPAuditStore(":memory:")
             ctx = GateContext(call_id=f"{split.upper()}-{call_type}-{c_idx}", borrower_token=f"{spk}_{c_idx}")
-            sess = StreamingSession(ctx=ctx, audit_store=store, predictor=pred, egemaps_extractor=ext, normaliser_priors=priors, apply_dsp=False)
-            obs_seq = [sess.step_1s(pcm[s * SR_8K : (s + 1) * SR_8K]).observation for s in range(len(pcm) // SR_8K)]
+            with StreamingSession(
+                ctx=ctx,
+                audit_store=store,
+                predictor=pred,
+                egemaps_extractor=ext,
+                normaliser_priors=priors,
+                apply_dsp=False,
+                skip_inference_after_terminal_latch=False,
+            ) as sess:
+                obs_seq = [sess.step_1s(pcm[s * SR_8K : (s + 1) * SR_8K]).observation for s in range(len(pcm) // SR_8K)]
             store.close()
             traces.append((call_type, onset_sec, obs_seq))
     return traces
@@ -975,6 +1172,16 @@ def run_part_d_constrained_tau_sweep(
 
 
 def main() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Stage 1 Calibration & v5.2 Paired Speaker Bootstrap")
+    ap.add_argument(
+        "--v52-bootstrap-only",
+        action="store_true",
+        help="Reproduce v52_paired_speaker_bootstrap_en_test and update eval/stage1_calibration_results.json.",
+    )
+    args, _ = ap.parse_known_args()
+
     t0 = time.perf_counter()
     root = Path(__file__).resolve().parents[1]
     manifest = root / "data" / "processed" / "manifest_frozen.csv"
@@ -990,8 +1197,22 @@ def main() -> None:
     priors_d = np.load(root / "models" / "priors_egemaps_8k.npz")
     priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
 
+    out_path = root / "eval" / "stage1_calibration_results.json"
+    if args.v52_bootstrap_only:
+        v52_boot = run_v52_paired_bootstrap(root, rows, X_raw, M_all, priors, n_boot=2000, seed=42)
+        existing = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else {}
+        existing["v52_paired_speaker_bootstrap_en_test"] = v52_boot
+        out_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        print(f"Updated v52_paired_speaker_bootstrap_en_test in {out_path} ({time.perf_counter() - t0:.1f}s)")
+        return
+
     print("[Stage 1A] Running 2,000-draw paired speaker bootstrap on EN test (18 speakers)...")
     part_a = run_part_a_paired_bootstrap(root, rows, X_raw, M_all, priors, n_boot=2000, seed=42)
+    v52_boot = (
+        run_v52_paired_bootstrap(root, rows, X_raw, M_all, priors, n_boot=2000, seed=42)
+        if (root / "models" / "dual_branch_stage_c_fp32.onnx").exists()
+        else None
+    )
 
     print("[Stage 1B] Running val-only runtime ensemble sweep (1,580 val clips)...")
     part_b = run_part_b_val_ensemble_sweep(root, rows, X_raw, M_all, priors)
@@ -999,8 +1220,16 @@ def main() -> None:
     # Build temporary model dir with val_selected_ensemble config so Parts C & D run against it cleanly
     with tempfile.TemporaryDirectory() as td:
         tdir = Path(td)
-        for fname in ("dual_branch_fp32.onnx", "egemaps_gbdt_5cls.onnx", "egemaps_gbdt_bin.onnx", "priors_egemaps_8k.npz"):
-            shutil.copy2(root / "models" / fname, tdir / fname)
+        for fname in (
+            "dual_branch_fp32.onnx",
+            "dual_branch_stage_c_fp32.onnx",
+            "egemaps_gbdt_5cls.onnx",
+            "egemaps_gbdt_bin.onnx",
+            "priors_egemaps_8k.npz",
+        ):
+            src_f = root / "models" / fname
+            if src_f.exists():
+                shutil.copy2(src_f, tdir / fname)
         orig_cfg = json.loads((root / "models" / "ensemble_config.json").read_text(encoding="utf-8"))
         sel_cfg = dict(orig_cfg)
         sel_cfg["blend_mode"] = part_b["selected_cls"]["blend_mode"]
@@ -1034,7 +1263,8 @@ def main() -> None:
         },
         "part_d_val_constrained_tau_and_test": part_d,
     }
-    out_path = root / "eval" / "stage1_calibration_results.json"
+    if v52_boot is not None:
+        out["v52_paired_speaker_bootstrap_en_test"] = v52_boot
     out_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(f"Wrote {out_path} in {out['elapsed_sec']:.1f}s")
     print(json.dumps(

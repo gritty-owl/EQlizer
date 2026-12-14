@@ -1,0 +1,34 @@
+{
+  "deployed_tau": 0.55,
+  "corpora": {
+    "SUBESCO_ext_test": {
+      "n_clips": 1200,
+      "n_speakers": 4,
+      "uar_4class_leakfree": 0.605,
+      "uar_4class_ci95": [
+        0.5312,
+        0.6787
+      ],
+      "binary_distress_auroc": 0.9706,
+      "binary_distress_pr_auc": 0.9041,
+      "female_sad_recall_at_tau": 0.57,
+      "male_sad_recall_at_tau": 0.79,
+      "gender_distress_recall_delta": 0.22
+    },
+    "MELD_ext_test": {
+      "n_clips": 2140,
+      "binary_distress_auroc_sad": 0.5848,
+      "binary_distress_pr_auc_sad": 0.1283,
+      "neg_vs_calm_auroc": 0.6417,
+      "teacher_arousal_ccc": 0.609,
+      "teacher_valence_ccc": 0.1231
+    },
+    "URDU_ext_test": {
+      "n_clips": 44,
+      "n_speakers": 4,
+      "angry_vs_calm_auroc": null,
+      "calm_recall": 0.7955,
+      "angry_stressed_recall": null
+    }
+  }
+}

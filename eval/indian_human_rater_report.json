@@ -116,64 +116,64 @@
   },
   "all_clips_zero_shot_metrics": {
     "n_clips": 148,
-    "arousal_ccc": 0.5247,
-    "valence_ccc": 0.3579,
-    "arousal_ccc_raw": 0.3904,
-    "valence_ccc_raw": 0.2974,
-    "uar_5class": 0.3766,
-    "uar_5class_no_ties": 0.3907,
+    "arousal_ccc": 0.7107,
+    "valence_ccc": 0.6595,
+    "arousal_ccc_raw": 0.6485,
+    "valence_ccc_raw": 0.6299,
+    "uar_5class": 0.4229,
+    "uar_5class_no_ties": 0.4298,
     "uar_speaker_ci95": [
-      0.3195,
-      0.4255
+      0.3532,
+      0.486
     ],
     "per_class_recall": {
-      "calm_cooperative": 0.5439,
+      "calm_cooperative": 0.9825,
       "stressed": 0.0,
-      "angry": 0.7391,
+      "angry": 0.5652,
       "resigned": 0.0,
-      "distressed": 0.6
+      "distressed": 0.5667
     },
     "binary_distress_n_pos": 30,
-    "binary_distress_auroc": 0.7554,
-    "binary_distress_pr_auc": 0.4578,
-    "binary_distress_recall_at_tau": 0.6667,
-    "binary_distress_clip_far_at_tau": 0.3136,
-    "deployed_tau": 0.325
+    "binary_distress_auroc": 0.9493,
+    "binary_distress_pr_auc": 0.8311,
+    "binary_distress_recall_at_tau": 0.5333,
+    "binary_distress_clip_far_at_tau": 0.0254,
+    "deployed_tau": 0.55
   },
   "held_out_indian_metrics": {
     "n_clips": 104,
-    "arousal_ccc": 0.5093,
-    "valence_ccc": 0.2879,
-    "arousal_ccc_raw": 0.3765,
-    "valence_ccc_raw": 0.23,
-    "uar_5class": 0.3482,
-    "uar_5class_no_ties": 0.3724,
+    "arousal_ccc": 0.6839,
+    "valence_ccc": 0.664,
+    "arousal_ccc_raw": 0.6538,
+    "valence_ccc_raw": 0.6292,
+    "uar_5class": 0.4569,
+    "uar_5class_no_ties": 0.4675,
     "uar_speaker_ci95": [
-      0.2714,
-      0.4074
+      0.3795,
+      0.5125
     ],
     "per_class_recall": {
-      "calm_cooperative": 0.4286,
+      "calm_cooperative": 1.0,
       "stressed": 0.0,
-      "angry": 0.8125,
+      "angry": 0.5625,
       "resigned": 0.0,
-      "distressed": 0.5
+      "distressed": 0.7222
     },
     "binary_distress_n_pos": 18,
-    "binary_distress_auroc": 0.6848,
-    "binary_distress_pr_auc": 0.3205,
-    "binary_distress_recall_at_tau": 0.6111,
-    "binary_distress_clip_far_at_tau": 0.314,
-    "deployed_tau": 0.325,
+    "binary_distress_auroc": 0.9557,
+    "binary_distress_pr_auc": 0.8522,
+    "binary_distress_recall_at_tau": 0.6667,
+    "binary_distress_clip_far_at_tau": 0.0233,
+    "deployed_tau": 0.55,
     "affine_calibration_params": {
       "val_speakers": [
         "SPK_01",
         "SPK_02"
       ],
-      "arousal_slope": 1.1727,
-      "arousal_intercept": -0.3108,
-      "valence_slope": 0.6246,
-      "valence_intercept": 0.041
+      "arousal_slope": 1.1948,
+      "arousal_intercept": -0.2739,
+      "valence_slope": 0.5943,
+      "valence_intercept": -0.2107
     }
   },
   "pass1_raw_audit": {

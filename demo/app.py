@@ -1,6 +1,7 @@
-"""EQlizer v3.3.2 — Two-Tab Live Agent Copilot & Judge Telemetry Dashboard (Streamlit).
+"""EQlizer v7.0 — Two-Tab Live Agent Copilot & Judge Telemetry Dashboard (Streamlit).
 
-Loads the promoted Dual-Branch v3 + <1 ms HistGBDT ONNX FP32 ensemble (`models/dual_branch_fp32.onnx`
+Loads the locked v7.0 Hybrid 6L-SSL + Dual-Branch + <1 ms HistGBDT ONNX FP32 ensemble
+via canonical `runtime/loader.py` (`models/ssl_pstn_6l_v7_fp32.onnx` + `models/dual_branch_fp32.onnx`
 + `models/egemaps_gbdt_*.onnx`, falling back to Tier-0 or Stub) + codec-matched priors + real
 `openSMILE eGeMAPSv02` extractor, or replays zero-CPU pre-computed traces under `--cached`.
 """
@@ -9,6 +10,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -23,17 +25,28 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from dataclasses import replace as _dc_replace
 from eval.degrade import add_modulated_babble_noise, apply_amrnb_codec_8k, has_amrnb_encoder
 from eval.metrics import compute_bfsi_roi_economics
+from outbox_relay import OutboxRelayWorker, RelayResult
 from runtime.audio_dsp import SR_8K, apply_telephony_bandpass_8k, g711_alaw_codec, sanitize_headroom_8k
 from runtime.audit_store import DPDPAuditStore
-from runtime.crm_policy import POLICY_VERSION
+from runtime.crm_policy import POLICY_VERSION, CrmPolicyConfig
 from runtime.dispatcher import ActionDispatcher
-from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
+from runtime.loader import load_runtime_gate_config, load_runtime_stack as load_canonical_runtime_stack
+from runtime.model_onnx import OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.policy_engine import GateConfig
-from runtime.schemas import ConsentFlags, GateContext, STATE_NAMES, WindowObservation
+from runtime.schemas import (
+    ConsentFlags,
+    DEFAULT_MODEL_VERSION,
+    GateContext,
+    IdempotencyConflictError,
+    LockStateConflictError,
+    STATE_NAMES,
+    WindowObservation,
+)
 from runtime.stream_engine import StepOutput, StreamingSession
 
 IVR_ENGLISH = (
@@ -54,29 +67,35 @@ def _load_runtime_stack():
     models_dir = ROOT / "models"
     priors_file = models_dir / "priors_egemaps_8k.npz"
     dual_file = models_dir / "dual_branch_fp32.onnx"
+    cfg_file = models_dir / "ensemble_config.json"
     tier0_file = models_dir / "tier0_egemaps_fp32.onnx"
+
+    if dual_file.exists() and cfg_file.exists():
+        stack = load_canonical_runtime_stack(models_dir, n_threads=2)
+        return stack.predictor, stack.egemaps_extractor, stack.priors, stack.model_label, stack.license_tier
 
     priors = None
     if priors_file.exists():
         d = np.load(priors_file)
         priors = NormaliserPriors(mu_pop=d["mu_pop"], sigma_pop=d["sigma_pop"])
 
-    if dual_file.exists():
-        pred = OnnxDualBranchPredictor(dual_file, n_threads=2)
-        lbl = (
-            "Dual-Branch v3 + <1 ms HistGBDT ONNX Ensemble (eGeMAPS + 3-ch 8kHz Log-Mel)"
-            if pred.has_gbdt_ensemble
-            else "Dual-Branch v3 ONNX FP32 (eGeMAPS + 3-ch 8kHz Log-Mel SE-ResNet+BiGRU)"
-        )
-        return pred, OpenSmileEGemapsExtractor(SR_8K), priors, lbl
     if tier0_file.exists():
         return (
             OnnxTier0Predictor(tier0_file, n_threads=2),
             OpenSmileEGemapsExtractor(SR_8K),
             priors,
             "Tier-0 ONNX FP32 (eGeMAPS 93-d Residual Gated MLP + GRL)",
+            "research_nc",
         )
-    return None, None, priors, "Stub Acoustic Predictor (No ONNX model found)"
+    return None, None, priors, "Stub Acoustic Predictor (No ONNX model found)", "research_nc"
+
+
+class _DemoDryRunTransport:
+    """In-process dry-run CRM webhook transport for interactive OutboxRelayWorker testing."""
+
+    def send(self, event: dict, headers: dict[str, str]) -> RelayResult:
+        del headers
+        return RelayResult(ok=True, external_crm_ref=f"CRM-DEMO-{event['id']}")
 
 
 @st.cache_data
@@ -140,22 +159,17 @@ def _load_cached_traces() -> dict:
 @st.cache_data
 def _load_operating_point() -> tuple[GateConfig, dict]:
     p = ROOT / "eval" / "operating_point_sweep.json"
-    if p.exists():
-        data = json.loads(p.read_text(encoding="utf-8"))
-        sel = data.get("selected_val_operating_point", {})
-        test_res = data.get("held_out_test_result", {})
-        tau_val = float(sel.get("tau", 0.325))
-        cfg = GateConfig(
-            tau_distress=tau_val,
-            tau_hi=float(sel.get("tau_hi", 0.55)),
-            k_hits=int(sel.get("k", 3)),
-            n_window=int(sel.get("n", 5)),
-            quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau_val, 0.25))),
-            max_norm_entropy=float(sel.get("max_norm_entropy", data.get("max_norm_entropy", 0.90))),
-            entropy_abstain_floor=float(sel.get("entropy_abstain_floor", data.get("entropy_abstain_floor", 0.03))),
-        )
-        return cfg, test_res
-    return GateConfig(), {}
+    cfg = load_runtime_gate_config(ROOT / "models", fallback_sweep_json=p)
+    test_res = json.loads(p.read_text(encoding="utf-8")).get("held_out_test_result", {}) if p.exists() else {}
+    return cfg, test_res
+
+
+@st.cache_data
+def _load_call_sim_v2() -> dict:
+    p = ROOT / "eval" / "call_sim_v2_results.json"
+    if not p.exists():
+        return {}
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
 @st.cache_data
@@ -192,6 +206,7 @@ def _apply_codec_mode(x: np.ndarray, codec_mode: str) -> np.ndarray:
     return x.astype(np.float32)
 
 
+@st.cache_data(max_entries=16, show_spinner=False)
 def _decode_audio_bytes(raw_bytes: bytes, codec_mode: str, repeat_for_call: int = 1) -> np.ndarray:
     """Decode uploaded WAV/FLAC or live browser mic audio bytes purely in RAM (zero disk writes)."""
     x, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=False)
@@ -207,6 +222,7 @@ def _decode_audio_bytes(raw_bytes: bytes, codec_mode: str, repeat_for_call: int 
     return _apply_codec_mode(x, codec_mode)
 
 
+@st.cache_data(max_entries=32, show_spinner=False)
 def _load_and_degrade_wav(wav_path: str, codec_mode: str, repeat_for_call: int = 3) -> np.ndarray:
     x, sr = sf.read(wav_path, dtype="float32", always_2d=False)
     if x.ndim == 2:
@@ -244,6 +260,7 @@ def _replay_cached_trace(
     ctx: GateContext,
     store: DPDPAuditStore,
     gate_cfg: GateConfig,
+    model_version: str = f"{DEFAULT_MODEL_VERSION}-cached",
 ) -> tuple[pd.DataFrame, StepOutput, StreamingSession]:
     """Zero-CPU emergency fallback: replays cached observations through live SafetyGate & SQLite."""
     sess = StreamingSession(ctx=ctx, audit_store=store, predictor=None, egemaps_extractor=None, gate_cfg=gate_cfg)
@@ -270,7 +287,7 @@ def _replay_cached_trace(
         )
         sess._t_sec = obs.t_sec
         dec = gate.decide(obs, ctx)
-        store.log_decision(ctx, dec, model_version="eqlizer-v3.3-cached", legal_hold=dec.account_locked_sqlite)
+        store.log_decision(ctx, dec, model_version=model_version, legal_hold=dec.account_locked_sqlite)
         pkt = disp.build_handoff_packet(ctx, obs, dec) if (dec.latched_in_call or dec.crm_staged_action is not None) else None
         out = StepOutput(obs, dec, pkt, dec.action)
         last_out = out
@@ -299,12 +316,13 @@ def _replay_cached_trace(
 
 
 def main() -> None:
-    st.set_page_config(page_title="EQlizer v3.3.2 — Acoustic Guardrail", layout="wide")
+    st.set_page_config(page_title="EQlizer v7.0 — Acoustic Guardrail", layout="wide")
     cli_cached = "--cached" in sys.argv
     cached_bundle = _load_cached_traces()
     gate_cfg, heldout_sweep_res = _load_operating_point()
-    predictor, eg_ext, priors, model_label = (
-        (None, None, None, "Cached Trace Replay (0 ms live inference)")
+    call_sim_v2 = _load_call_sim_v2()
+    predictor, eg_ext, priors, model_label, license_tier = (
+        (None, None, None, "Cached Trace Replay (0 ms live inference)", "research_nc")
         if cli_cached
         else _load_runtime_stack()
     )
@@ -312,21 +330,23 @@ def main() -> None:
     indian_clips = [] if cli_cached else _load_indian_test_clips()
     iitkgp_clips = [] if cli_cached else _load_iitkgp_test_clips()
 
-    st.title("EQlizer v3.3.2 — Voice-Only Affect & Fail-Closed Distress Guardrail")
-    st.caption(
-        f"Active Engine: **{model_label}** | Operating Point: `tau={gate_cfg.tau_distress}, "
-        f"tau_hi={gate_cfg.tau_hi}, k={gate_cfg.k_hits}/{gate_cfg.n_window}, "
-        f"ent_floor={gate_cfg.entropy_abstain_floor:.2f} @ {gate_cfg.max_norm_entropy:.2f}` | "
-        f"Policy: `{POLICY_VERSION}` | Zero-ASR Runtime (AST-Enforced)"
+    sample_cached_ver = next(
+        (str(v.get("model_version")) for v in cached_bundle.values() if isinstance(v, dict) and v.get("model_version")),
+        DEFAULT_MODEL_VERSION,
     )
-    if cli_cached:
-        st.warning(
-            "Running in `--cached` emergency fallback mode — replaying public RAVDESS traces from "
-            "`demo/cached_traces.json` with 0 CPU inference load."
-        )
+    active_model_ver = sample_cached_ver if cli_cached else str(getattr(predictor, "model_version", DEFAULT_MODEL_VERSION))
+    ver_tag = active_model_ver.replace("eqlizer-", "")
+    ema_d_val = getattr(predictor, "ema_alpha_distress", None)
+    cb_rho_val = float(getattr(predictor, "causal_baseline_rho", 0.0))
+    stream_stats = (
+        f" | Stream: `ema_d={ema_d_val:.2f}, cb_rho={cb_rho_val:.2f}`"
+        if ema_d_val is not None
+        else (f" | Stream: `cb_rho={cb_rho_val:.2f}`" if cb_rho_val > 0.0 else "")
+    )
 
     if "audit_store" not in st.session_state:
-        st.session_state.audit_store = DPDPAuditStore(ROOT / "demo" / "eqlizer_demo.db")
+        db_path = Path(os.environ.get("EQLIZER_DEMO_DB", str(ROOT / "demo" / "eqlizer_demo.db")))
+        st.session_state.audit_store = DPDPAuditStore(db_path)
     if "call_seq" not in st.session_state:
         st.session_state.call_seq = 0
     store: DPDPAuditStore = st.session_state.audit_store
@@ -342,6 +362,62 @@ def main() -> None:
         )
         hardship_eligible = st.checkbox("Borrower Eligible for Restructuring Policy", value=True)
         consent_affect = st.checkbox("Borrower Granted Tone-Safety Consent", value=True)
+        with st.expander("NBFC CRM Policy Overrides (Optional)"):
+            npa_cliff_in = int(st.number_input("NPA Cliff DPD", min_value=1, max_value=88, value=80, step=1))
+            cooloff_days_in = int(st.number_input("Cool-Off Days", min_value=1, max_value=30, value=7, step=1))
+            retain_crm_hold = st.checkbox("Retain Non-Lock Confirmed CRM Legal Hold", value=False)
+            try:
+                active_crm_policy = CrmPolicyConfig(
+                    npa_cliff=npa_cliff_in,
+                    npa_threshold=90,
+                    cooloff_days=cooloff_days_in,
+                )
+            except ValueError as exc:
+                st.error(f"Invalid policy override ({exc}); reverting to default.")
+                active_crm_policy = CrmPolicyConfig()
+
+    gate_cfg = _dc_replace(
+        gate_cfg,
+        dpd_npa_cliff=active_crm_policy.npa_cliff,
+        dpd_npa_threshold=active_crm_policy.npa_threshold,
+        crm_policy=active_crm_policy,
+    )
+    active_policy_ver = active_crm_policy.policy_version_tag()
+
+    st.title(f"EQlizer {ver_tag} — Voice-Only Affect & Fail-Closed Distress Guardrail")
+    cb_max_win = int(getattr(predictor, "causal_baseline_max_window", 30))
+    cb_one_sided = bool(getattr(predictor, "causal_baseline_one_sided", True))
+    cb_desc = (
+        f"cb_rho={cb_rho_val:.2f} ({'one-sided' if cb_one_sided else '2-sided'}, {cb_max_win}s win)"
+        if cb_rho_val > 0.0
+        else ""
+    )
+    if ema_d_val is not None and cb_desc:
+        stream_stats = f" | Stream: `ema_d={ema_d_val:.2f}, {cb_desc}`"
+    elif ema_d_val is not None:
+        stream_stats = f" | Stream: `ema_d={ema_d_val:.2f}`"
+    elif cb_desc:
+        stream_stats = f" | Stream: `{cb_desc}`"
+    else:
+        stream_stats = ""
+    st.caption(
+        f"Active Engine: **{model_label}** | Operating Point: `tau={gate_cfg.tau_distress}, "
+        f"tau_hi={gate_cfg.tau_hi}, k={gate_cfg.k_hits}/{gate_cfg.n_window}, "
+        f"silence_decay={gate_cfg.silence_decay_windows}s, "
+        f"cusum={gate_cfg.cusum_threshold}, ent_floor={gate_cfg.entropy_abstain_floor:.2f} @ {gate_cfg.max_norm_entropy:.2f}`"
+        f"{stream_stats} | Policy: `{active_policy_ver}` | License: `{license_tier}` | Zero-ASR Runtime (AST-Enforced)"
+    )
+    if cli_cached:
+        sample_entry = next(iter(cached_bundle.values()), {})
+        matched_sentence = sample_entry.get("matched_text_sentence", "")
+        sent_note = f' (`"{matched_sentence}"`)' if matched_sentence else ""
+        corpora = sorted({str(v.get("corpus", "Held-Out")) for v in cached_bundle.values() if isinstance(v, dict)})
+        st.warning(
+            f"Running in `--cached` emergency fallback mode — replaying matched-text {' / '.join(corpora)} "
+            f"traces{sent_note} from `demo/cached_traces.json` with 0 CPU inference load."
+        )
+
+    with st.sidebar:
 
         selected_clip = None
         uploaded_audio_bytes: bytes | None = None
@@ -449,11 +525,16 @@ def main() -> None:
             )
             if st.button("Supervisor Resolve Lock"):
                 store.supervisor_resolve_lock(borrower_token, supervisor_id="SUP-DEMO-01")
+                st.session_state.pop("last_crm_confirm_msg", None)
                 st.rerun()
 
     tab1, tab2 = st.tabs(["Tab 1: Agent Copilot View", "Tab 2: Judge Telemetry & Proof Lab"])
 
     if run_call:
+        st.session_state.pop("last_crm_confirm_msg", None)
+        prev_sess = st.session_state.get("last_sess")
+        if prev_sess is not None and hasattr(prev_sess, "close"):
+            prev_sess.close()
         st.session_state.call_seq += 1
         ctx = GateContext(
             call_id=f"CALL-{borrower_token}-{int(time.time()) % 100000}-{st.session_state.call_seq}",
@@ -465,17 +546,21 @@ def main() -> None:
             consent=ConsentFlags(recording=True, affect_analysis=consent_affect),
         )
         if cli_cached and selected_cached_key and selected_cached_key in cached_bundle:
+            cached_entry = cached_bundle[selected_cached_key]
+            cached_mv = f"{cached_entry.get('model_version', DEFAULT_MODEL_VERSION)}-cached"
             df_run, chosen_out, sess = _replay_cached_trace(
-                cached_bundle[selected_cached_key]["trace"],
+                cached_entry["trace"],
                 ctx=ctx,
                 store=store,
                 gate_cfg=gate_cfg,
+                model_version=cached_mv,
             )
             st.session_state.last_trace = df_run
             st.session_state.last_out = chosen_out
             st.session_state.last_final_out = getattr(sess, "_last_final_out", chosen_out)
             st.session_state.last_ctx = ctx
             st.session_state.last_sess = sess
+            st.session_state.last_policy_ver = active_policy_ver
         else:
             sess = StreamingSession(
                 ctx=ctx,
@@ -485,6 +570,7 @@ def main() -> None:
                 normaliser_priors=priors,
                 gate_cfg=gate_cfg,
                 apply_dsp=(codec_mode == "Clean 8 kHz PCM"),
+                skip_inference_after_terminal_latch=False,
             )
             if uploaded_audio_bytes is not None:
                 wav = _decode_audio_bytes(uploaded_audio_bytes, codec_mode, repeat_for_call=3)
@@ -492,43 +578,49 @@ def main() -> None:
                 wav = _load_and_degrade_wav(selected_clip["wav_path"], codec_mode, repeat_for_call=3)
             else:
                 wav = _synth_demo_call(scenario, codec_mode, n_sec=14)
+            if len(wav) < SR_8K:
+                wav = np.pad(wav, (0, SR_8K - len(wav)))
 
             rows = []
             last_out_run: StepOutput | None = None
             peak_out: StepOutput | None = None
             peak_sev = -1
-            for sec in range(len(wav) // SR_8K):
-                out = sess.step_1s(wav[sec * SR_8K : (sec + 1) * SR_8K])
-                last_out_run = out
-                sev = _decision_severity(out.decision)
-                if sev >= peak_sev:
-                    peak_sev = sev
-                    peak_out = out
-                d_val = (
-                    out.observation.distress_prob
-                    if out.observation.distress_prob is not None
-                    else out.observation.probs[4]
-                )
-                rows.append(
-                    {
-                        "t_sec": out.observation.t_sec,
-                        "arousal": out.observation.arousal,
-                        "valence": out.observation.valence,
-                        "snr_db": out.observation.snr_db,
-                        "latency_ms": out.observation.latency_ms,
-                        "distress_prob": d_val,
-                        "action": out.decision.action,
-                        "display_action": out.display_action,
-                        "reason": ",".join(out.decision.reason_codes),
-                        **{STATE_NAMES[i]: out.observation.probs[i] for i in range(5)},
-                    }
-                )
+            try:
+                for sec in range(len(wav) // SR_8K):
+                    out = sess.step_1s(wav[sec * SR_8K : (sec + 1) * SR_8K])
+                    last_out_run = out
+                    sev = _decision_severity(out.decision)
+                    if sev >= peak_sev:
+                        peak_sev = sev
+                        peak_out = out
+                    d_val = (
+                        out.observation.distress_prob
+                        if out.observation.distress_prob is not None
+                        else out.observation.probs[4]
+                    )
+                    rows.append(
+                        {
+                            "t_sec": out.observation.t_sec,
+                            "arousal": out.observation.arousal,
+                            "valence": out.observation.valence,
+                            "snr_db": out.observation.snr_db,
+                            "latency_ms": out.observation.latency_ms,
+                            "distress_prob": d_val,
+                            "action": out.decision.action,
+                            "display_action": out.display_action,
+                            "reason": ",".join(out.decision.reason_codes),
+                            **{STATE_NAMES[i]: out.observation.probs[i] for i in range(5)},
+                        }
+                    )
+            finally:
+                sess.close()
             chosen_out = last_out_run if (last_out_run is not None and last_out_run.decision.latched_in_call) else peak_out
             st.session_state.last_trace = pd.DataFrame(rows)
             st.session_state.last_out = chosen_out
             st.session_state.last_final_out = last_out_run or chosen_out
             st.session_state.last_ctx = ctx
             st.session_state.last_sess = sess
+            st.session_state.last_policy_ver = active_policy_ver
 
     has_stream = "last_trace" in st.session_state and "last_out" in st.session_state
 
@@ -555,6 +647,7 @@ def main() -> None:
                 or abs(float(ist_hour) - float(ctx.ist_hour)) > 1e-6
                 or dpd_bucket != ctx.dpd_bucket
                 or hardship_eligible != ctx.hardship_eligible
+                or st.session_state.get("last_policy_ver", active_policy_ver) != active_policy_ver
             )
 
             c1, c2 = st.columns([1.3, 1.0])
@@ -631,28 +724,60 @@ def main() -> None:
                     )
                     lock_rec = store.get_active_lock(ctx.borrower_token)
                     lock_mode_str = lock_rec["lock_mode"] if lock_rec else "NONE (Call-Scoped Only)"
+                    upgrade_info = ""
+                    if spec.confirmed_lock_mode:
+                        sla_note = (
+                            f"{spec.cool_off_days}d cool-off"
+                            if spec.cool_off_days is not None
+                            else (f"{spec.callback_sla_hours:.0f}h SLA" if spec.callback_sla_hours is not None else "")
+                        )
+                        upgrade_info = (
+                            f" -> Confirm Upgrade: `{spec.confirmed_lock_mode}`"
+                            + (f" ({sla_note})" if sla_note else "")
+                        )
                     st.markdown(
                         f"**Queue Tier:** `{pkt.queue_tier}` | **Policy:** `{spec.policy_version}`  \n"
                         f"**Trigger Reason:** `{', '.join(pkt.reason_codes)}`  \n"
                         f"**Exact DPD Days:** `{spec.dpd_days}` | **Policy Check Req:** `{spec.policy_eligibility_check_required}`  \n"
-                        f"**Cross-Call SQLite Lock:** `{pkt.cross_call_locked}` (`{lock_mode_str}`)  \n"
+                        f"**Cross-Call SQLite Lock:** `{pkt.cross_call_locked}` (`{lock_mode_str}`{upgrade_info})  \n"
                         f"**Staged Code:** `{pkt.staged_crm_action}` (`{spec.endpoint}`)  \n"
                         f"**Suggested Opener:** *{pkt.suggested_opener}*"
                     )
                     b1, b2 = st.columns(2)
                     if b1.button("Confirm Staged CRM Action", disabled=ctx_drifted):
-                        ev = sess.dispatcher.confirm_crm_action(ctx, dec, agent_id="AGT-01")
-                        st.success(
-                            f"Persisted (`{ev['delivery_state']}`, replayed=`{ev['replayed']}`) -> "
-                            f"`{ev['endpoint']}` | Key: `{ev['headers']['Idempotency-Key']}`"
-                        )
+                        try:
+                            ev = sess.dispatcher.confirm_crm_action(
+                                ctx,
+                                dec,
+                                agent_id="AGT-01",
+                                place_legal_hold=(True if retain_crm_hold else None),
+                            )
+                            sup_note = (
+                                f" | supersedes=`#{ev['supersedes_event_id']}`"
+                                if ev.get("supersedes_event_id") is not None
+                                else ""
+                            )
+                            st.session_state["last_crm_confirm_msg"] = (
+                                f"Persisted (`{ev['delivery_state']}`, replayed=`{ev['replayed']}`{sup_note}) -> "
+                                f"`{ev['endpoint']}` | Key: `{ev['headers']['Idempotency-Key']}`"
+                            )
+                            st.rerun()
+                        except (ValueError, IdempotencyConflictError, LockStateConflictError) as exc:
+                            st.session_state.pop("last_crm_confirm_msg", None)
+                            st.error(f"CRM confirmation blocked: {exc}")
+                    if st.session_state.get("last_crm_confirm_msg"):
+                        st.success(st.session_state["last_crm_confirm_msg"])
                     if dec.latched_in_call and b2.button("Dismiss False Latch (Log QA Dispute)"):
                         res = sess.dispatcher.dismiss_false_latch(
-                            ctx, dec, dispute_reason="Agent verified borrower calm"
+                            ctx,
+                            dec,
+                            dispute_reason="Agent verified borrower calm",
+                            agent_id="AGT-01",
                         )
                         st.info(
-                            f"Logged `{res['logged_code']}` (`{res['disputed_reason']}`) | "
+                            f"Logged `{res['logged_code']}` (`{res['disputed_reason']}` by `{res['disputed_by']}`) | "
                             f"In-call latch immutable: `{res['in_call_latch_immutable']}` | "
+                            f"Bot lock intact: `{res['automated_bot_lock_intact']}` | "
                             f"Uncertainty QA flagged: `{res['uncertainty_qa_flagged']}` | "
                             f"Cleared uncertainty hold: `{res['cleared_uncertainty_hold']}`"
                         )
@@ -701,21 +826,29 @@ def main() -> None:
             st.bar_chart(active_probs_df)
 
         st.subheader("Transparent 10,000-Call BFSI ROI & Break-Even Sensitivity (1.5% Prevalence)")
-        meas_rec = float(heldout_sweep_res.get("call_level_distress_recall", 0.20))
-        meas_full_far = float(heldout_sweep_res.get("call_level_false_handoff_rate", 0.1667))
-        meas_exp_far = float(heldout_sweep_res.get("combined_non_distress_exposure_far", 0.1167))
-        preset_opts = [
-            f"Measured Held-Out — Full-Call FAR ({meas_rec:.0%} Recall / {meas_full_far:.2%} FAR)",
-            f"Measured Held-Out — Exposure FAR ({meas_rec:.0%} Recall / {meas_exp_far:.2%} FAR)",
-            "Target Production (80% Recall / 8% FAR)",
-        ]
-        roi_preset = st.radio("Operating Point Preset", preset_opts, index=1, horizontal=True)
-        if roi_preset == preset_opts[0]:
-            preset_key, default_rec, default_far = "full", meas_rec, meas_full_far
-        elif roi_preset == preset_opts[1]:
-            preset_key, default_rec, default_far = "exp", meas_rec, meas_exp_far
-        else:
-            preset_key, default_rec, default_far = "target", 0.80, 0.08
+        meas_rec = float(heldout_sweep_res.get("call_level_distress_recall", 0.30))
+        meas_full_far = float(heldout_sweep_res.get("call_level_false_handoff_rate", 0.0))
+        meas_exp_far = float(heldout_sweep_res.get("combined_non_distress_exposure_far", 0.0))
+        ears_gate = (call_sim_v2.get("ears_track_b_50_60s") or {}).get("deployed_gate") or {}
+        n100_res = heldout_sweep_res.get("held_out_test_n100_tight_ci") or {}
+
+        preset_map: dict[str, tuple[str, float, float]] = {}
+        if ears_gate:
+            e_rec = float(ears_gate.get("call_level_distress_recall", 0.52))
+            e_full = float(ears_gate.get("call_level_false_handoff_rate", 0.03))
+            e_exp = float(ears_gate.get("combined_non_distress_exposure_far", 0.04))
+            preset_map[f"Meta EARS 50-60s — Full FAR ({e_rec:.0%} Recall / {e_full:.2%} FAR)"] = ("ears_full", e_rec, e_full)
+            preset_map[f"Meta EARS 50-60s — Exposure FAR ({e_rec:.0%} Recall / {e_exp:.2%} FAR)"] = ("ears_exp", e_rec, e_exp)
+        if n100_res:
+            n_rec = float(n100_res.get("call_level_distress_recall", 0.38))
+            n_far = float(n100_res.get("call_level_false_handoff_rate", 0.02))
+            preset_map[f"Call-Sim n=100 ({n_rec:.0%} Recall / {n_far:.2%} FAR)"] = ("cs100", n_rec, n_far)
+        preset_map[f"Call-Sim n=30 ({meas_rec:.0%} Recall / {meas_full_far:.2%} FAR)"] = ("cs30", meas_rec, meas_full_far)
+        preset_map["Target Production (80% Recall / 8% FAR)"] = ("target", 0.80, 0.08)
+
+        preset_opts = list(preset_map.keys())
+        roi_preset = st.radio("Operating Point Preset", preset_opts, index=0, horizontal=True)
+        preset_key, default_rec, default_far = preset_map[roi_preset]
 
         s1, s2, s3, s4 = st.columns(4)
         r_prev = s1.slider(
@@ -726,7 +859,7 @@ def main() -> None:
             0.05,
             0.95,
             float(round(min(max(default_rec, 0.05), 0.95), 2)),
-            0.05,
+            0.01,
             key=f"roi_rec_{preset_key}",
         )
         far_val = s3.slider(
@@ -767,7 +900,7 @@ def main() -> None:
             f"₹{roi['phase1_batch_qa_savings_inr']:,.0f} (Comb: ₹{roi['combined_net_value_with_phase1_qa_inr']:,.0f})",
         )
 
-        st.subheader("Live SQLite Audit Log & Persisted CRM Events")
+        st.subheader("Live SQLite Audit Log, Outbox Relay & Legal Holds (Schema v3)")
         a1, a2 = st.columns(2)
         with a1:
             st.caption("Recent `audit_logs` (Zero audio / zero transcript)")
@@ -777,12 +910,58 @@ def main() -> None:
             else:
                 st.caption("No audit rows recorded yet.")
         with a2:
-            st.caption("Persisted `confirmed_crm_events`")
+            st.caption("Persisted `confirmed_crm_events` (Transactional Outbox)")
             crm_evts = store.get_confirmed_crm_events(limit=8)
             if crm_evts:
                 st.dataframe(pd.DataFrame(crm_evts), width="stretch")
             else:
                 st.caption("No CRM actions confirmed yet.")
+
+        g1, g2 = st.columns(2)
+        with g1:
+            pending_outbox = store.get_pending_outbox_events(limit=100)
+            st.markdown(f"**Transactional Outbox Relay (`outbox_relay`):** `{len(pending_outbox)}` pending event(s)")
+            if st.button("Dispatch Pending Outbox (Dry-Run Relay)"):
+                relay_stats = OutboxRelayWorker(store, _DemoDryRunTransport()).poll_once()
+                st.session_state["last_relay_msg"] = (
+                    f"Outbox relay complete: claimed={relay_stats['claimed']}, "
+                    f"delivered={relay_stats['delivered']}, retried={relay_stats['retried']}, "
+                    f"dead_lettered={relay_stats['dead_lettered']}"
+                )
+                st.rerun()
+            if st.session_state.get("last_relay_msg"):
+                st.success(st.session_state["last_relay_msg"])
+
+        with g2:
+            active_holds = store.get_active_legal_holds()
+            st.markdown(f"**Active `call_legal_holds`:** `{len(active_holds)}` call(s) held")
+            if active_holds:
+                st.dataframe(pd.DataFrame(active_holds), width="stretch")
+            hold_call_choices = list(
+                dict.fromkeys(
+                    [h["call_id"] for h in active_holds] + [str(r["call_id"]) for r in logs]
+                )
+            )
+            if hold_call_choices:
+                sel_erase_call = st.selectbox("Select Call ID for Legal Hold / DPDP `/erase`", hold_call_choices)
+                d1, d2 = st.columns(2)
+                if d1.button("DPO: Release Legal Hold"):
+                    released_n = store.release_legal_hold(
+                        sel_erase_call,
+                        released_by="DPO-DEMO-01",
+                        release_reason="Demo false-positive / retention clearance",
+                    )
+                    st.session_state["last_dpdp_msg"] = f"Released `{released_n}` legal hold(s) for `{sel_erase_call}`."
+                    st.rerun()
+                if d2.button("Run DPDP /erase on Selected Call"):
+                    er_res = store.erase_call(sel_erase_call)
+                    st.session_state["last_dpdp_msg"] = (
+                        f"DPDP `/erase` on `{sel_erase_call}`: deleted_rows={er_res['deleted_rows']}, "
+                        f"retained_legal_hold={er_res['retained_legal_hold']}"
+                    )
+                    st.rerun()
+            if st.session_state.get("last_dpdp_msg"):
+                st.info(st.session_state["last_dpdp_msg"])
 
 
 if __name__ == "__main__":

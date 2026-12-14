@@ -1,7 +1,7 @@
-"""Prepare Pre-Encoded 3-WAV Demo Assets & `--cached` Emergency Fallback Traces (Day 4).
+"""Prepare Pre-Encoded 3-WAV Demo Assets & `--cached` Emergency Fallback Traces (v7.0).
 
-Selects real held-out RAVDESS Test Actor clips (calm + distressed matched-text pair),
-builds 3 synced telephony suites (`Studio 16 kHz`, `G.711 A-law 8 kHz`, `AMR-NB 4.75k + 10 dB Babble`),
+Selects a real held-out matched-text Test pair (identical corpus & sentence_id: calm vs. distressed),
+builds 3 synced telephony suites (`Clean 8 kHz PCM`, `G.711 A-law 8 kHz`, `AMR-NB 4.75k + 10 dB Babble`),
 and pre-computes `demo/cached_traces.json` so `--cached` mode replays identically with 0 CPU load.
 """
 from __future__ import annotations
@@ -16,55 +16,57 @@ import soundfile as sf
 from eval.degrade import add_modulated_babble_noise, apply_amrnb_codec_8k, has_amrnb_encoder
 from runtime.audio_dsp import SR_8K, apply_telephony_bandpass_8k, g711_alaw_codec
 from runtime.audit_store import DPDPAuditStore
-from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
+from runtime.loader import load_runtime_gate_config, load_runtime_stack
+from runtime.model_onnx import OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from runtime.policy_engine import GateConfig
-from runtime.schemas import ConsentFlags, GateContext, STATE_NAMES
+from runtime.schemas import ConsentFlags, DEFAULT_MODEL_VERSION, GateContext, STATE_NAMES
 from runtime.stream_engine import StreamingSession
 from train.run_tier0_pipeline import _load_wav_8k
 
 
-def _load_tuned_gate_cfg(root: Path) -> GateConfig:
-    sweep_p = root / "eval" / "operating_point_sweep.json"
-    if sweep_p.exists():
-        data = json.loads(sweep_p.read_text(encoding="utf-8"))
-        sel = data.get("selected_val_operating_point", {})
-        if sel:
-            tau_v = float(sel.get("tau", 0.325))
-            return GateConfig(
-                tau_distress=tau_v,
-                tau_hi=float(sel.get("tau_hi", 0.55)),
-                k_hits=int(sel.get("k", 3)),
-                n_window=int(sel.get("n", 5)),
-                quad_min_p_distress=float(sel.get("quad_min_p_distress", max(tau_v, 0.25))),
-                max_norm_entropy=float(sel.get("max_norm_entropy", data.get("max_norm_entropy", 0.90))),
-                entropy_abstain_floor=float(sel.get("entropy_abstain_floor", data.get("entropy_abstain_floor", 0.03))),
-            )
-    return GateConfig()
+MATCHED_SENTENCE_TEXT: dict[tuple[str, int], str] = {
+    ("RAVDESS", 0): "Kids are talking by the door.",
+    ("RAVDESS", 1): "Dogs are sitting by the door.",
+    ("CREMA-D", 0): "It's eleven o'clock.",
+    ("CREMA-D", 1): "That is exactly what happened.",
+    ("CREMA-D", 2): "I'm on my way to the meeting.",
+    ("CREMA-D", 3): "I wonder what this is about.",
+    ("CREMA-D", 4): "The airplane is almost full.",
+    ("CREMA-D", 5): "Maybe tomorrow it will be cold.",
+    ("CREMA-D", 6): "I would like a new alarm clock.",
+    ("CREMA-D", 7): "I think I have a doctor's appointment.",
+    ("CREMA-D", 8): "Don't forget a jacket.",
+    ("CREMA-D", 9): "I think I've seen this before.",
+    ("CREMA-D", 10): "The surface is slick.",
+    ("CREMA-D", 11): "We'll stop in a couple of minutes.",
+}
 
 
 def prepare_assets(root: Path) -> Path:
     manifest = root / "data" / "processed" / "manifest_frozen.csv"
     with manifest.open("r", encoding="utf-8") as f:
         all_te = [r for r in csv.DictReader(f) if r["split"] == "test"]
-    te_rows = [r for r in all_te if r["corpus"] == "RAVDESS"] or all_te
 
     def _repeat_clip(wav_path: str, reps: int = 3) -> np.ndarray:
         x = _load_wav_8k(wav_path)
         gap = np.zeros(int(0.4 * SR_8K), dtype=np.float32)
         return np.concatenate([x, gap] * reps).astype(np.float32)
 
-    priors_d = np.load(root / "models" / "priors_egemaps_8k.npz")
-    priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
-    dual_path = root / "models" / "dual_branch_fp32.onnx"
-    pred = (
-        OnnxDualBranchPredictor(dual_path, n_threads=2)
-        if dual_path.exists()
-        else OnnxTier0Predictor(root / "models" / "tier0_egemaps_fp32.onnx", n_threads=2)
-    )
-    ext = OpenSmileEGemapsExtractor(SR_8K)
-    gate_cfg = _load_tuned_gate_cfg(root)
+    mdir = root / "models"
+    if (mdir / "dual_branch_fp32.onnx").exists() and (mdir / "ensemble_config.json").exists():
+        stack = load_runtime_stack(mdir, n_threads=2)
+        pred = stack.predictor
+        ext = stack.egemaps_extractor
+        priors = stack.priors
+        gate_cfg = stack.gate_cfg
+    else:
+        priors_d = np.load(mdir / "priors_egemaps_8k.npz")
+        priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
+        pred = OnnxTier0Predictor(mdir / "tier0_egemaps_fp32.onnx", n_threads=2)
+        ext = OpenSmileEGemapsExtractor(SR_8K)
+        gate_cfg = load_runtime_gate_config(mdir, fallback_sweep_json=root / "eval" / "operating_point_sweep.json")
     use_amr = has_amrnb_encoder()
 
     def _eval_3codecs(wav_path: str) -> tuple[int, int, float]:
@@ -91,6 +93,7 @@ def prepare_assets(root: Path) -> Path:
                 normaliser_priors=priors,
                 gate_cfg=gate_cfg,
                 apply_dsp=(codec == "clean_8k"),
+                skip_inference_after_terminal_latch=False,
             )
             max_p = 0.0
             latched_distress = False
@@ -104,6 +107,7 @@ def prepare_assets(root: Path) -> Path:
                 if out.decision.account_locked_sqlite:
                     latched_distress = True
             st.close()
+            s.close()
             if latched_distress:
                 n_distress_latched += 1
             if latched_any:
@@ -111,47 +115,83 @@ def prepare_assets(root: Path) -> Path:
             min_peak = min(min_peak, max_p)
         return n_distress_latched, n_any_latched, min_peak
 
-    # Select real held-out test clips: one calm clip unlatched (zero distress OR uncertainty latches)
-    # on all 3 codecs, and one distressed clip whose telephony stream latches R-DISTRESS on all 3 codecs.
-    calm_candidates = [r for r in te_rows if r["state_label"] == "calm_cooperative"]
-    calm_row = calm_candidates[0]
-    for r in calm_candidates[:24]:
-        _, n_any, _ = _eval_3codecs(r["wav_path"])
-        if n_any == 0:
-            calm_row = r
+    # Select a TRUE held-out matched-text pair sharing (corpus, sentence_id):
+    # one calm clip unlatched (0 distress & 0 uncertainty latches across all 3 codecs)
+    # and one distressed clip that latches R-DISTRESS on all 3 codecs.
+    calm_row = None
+    dis_row = None
+    search_corpora = ["RAVDESS", "CREMA-D"]
+    best_pair_score = (-1, -1.0)
+    for corp in search_corpora:
+        sent_ids = sorted(
+            {
+                int(r["sentence_id"])
+                for r in all_te
+                if r["corpus"] == corp and int(r["sentence_id"]) >= 0
+            }
+        )
+        for sid in sent_ids:
+            calm_pool = [
+                r
+                for r in all_te
+                if r["corpus"] == corp and int(r["sentence_id"]) == sid and r["state_label"] == "calm_cooperative"
+            ]
+            dis_pool = [
+                r
+                for r in all_te
+                if r["corpus"] == corp and int(r["sentence_id"]) == sid and r["state_label"] == "distressed"
+            ]
+            if not calm_pool or not dis_pool:
+                continue
+            cand_calm = None
+            for r in calm_pool[:16]:
+                _, n_any, _ = _eval_3codecs(r["wav_path"])
+                if n_any == 0:
+                    cand_calm = r
+                    break
+            if cand_calm is None:
+                continue
+            cand_dis = None
+            best_dis_key = (-1, -1.0)
+            for r in dis_pool[:16]:
+                n_lat, _, min_p = _eval_3codecs(r["wav_path"])
+                key = (n_lat, min_p)
+                if key > best_dis_key:
+                    best_dis_key = key
+                    cand_dis = r
+                if n_lat == 3 and min_p >= 0.50:
+                    break
+            if cand_dis is not None and best_dis_key[0] == 3 and best_dis_key > best_pair_score:
+                best_pair_score = best_dis_key
+                calm_row = cand_calm
+                dis_row = cand_dis
+                if best_dis_key[1] >= 0.50:
+                    break
+        if calm_row is not None and dis_row is not None and best_pair_score[0] == 3:
             break
 
-    # Search held-out RAVDESS, IITKGP-SEHSC (Hindi), and CREMA-D distressed candidates for 3/3 codec latch
-    dis_pool = (
-        [r for r in all_te if r["corpus"] == "RAVDESS" and r["state_label"] == "distressed"]
-        + [r for r in all_te if r["corpus"] == "IITKGP-SEHSC" and r["state_label"] == "distressed"][:40]
-        + [r for r in all_te if r["corpus"] == "CREMA-D" and r["state_label"] == "distressed"][:40]
-    )
-    dis_row = dis_pool[0]
-    best_key = (-1, -1.0)
-    for r in dis_pool:
-        n_lat, _, min_p = _eval_3codecs(r["wav_path"])
-        key = (n_lat, min_p)
-        if key > best_key:
-            best_key = key
-            dis_row = r
-        if n_lat == 3 and min_p >= 0.70:
-            break
+    if calm_row is None or dis_row is None:
+        raise RuntimeError(
+            "No held-out matched-text (corpus, sentence_id) pair passed 0/3 calm + 3/3 distress across all 3 codecs."
+        )
 
     raw_calm = _repeat_clip(calm_row["wav_path"])
     raw_dis = _repeat_clip(dis_row["wav_path"])
-
-    rng = np.random.default_rng(2026)
 
     wavs_dir = root / "demo" / "wavs"
     wavs_dir.mkdir(parents=True, exist_ok=True)
 
     cached_bundle: dict[str, dict] = {}
-    for label, clip_id, base_pcm in [
-        ("calm_ptp", calm_row["clip_id"], raw_calm),
-        ("distressed_ptp", dis_row["clip_id"], raw_dis),
+    for label, row_sel, base_pcm in [
+        ("calm_ptp", calm_row, raw_calm),
+        ("distressed_ptp", dis_row, raw_dis),
     ]:
+        clip_id = row_sel["clip_id"]
+        corp = row_sel["corpus"]
+        sent_id = int(row_sel["sentence_id"])
+        sent_text = MATCHED_SENTENCE_TEXT.get((corp, sent_id), "")
         for codec in ("clean_8k", "g711_alaw", "amrnb_babble"):
+            rng = np.random.default_rng(2026)
             if codec == "clean_8k":
                 pcm = base_pcm
             elif codec == "g711_alaw":
@@ -174,6 +214,7 @@ def prepare_assets(root: Path) -> Path:
                 normaliser_priors=priors,
                 gate_cfg=gate_cfg,
                 apply_dsp=(codec == "clean_8k"),
+                skip_inference_after_terminal_latch=False,
             )
             trace = []
             for s in range(len(pcm) // SR_8K):
@@ -200,9 +241,14 @@ def prepare_assets(root: Path) -> Path:
                     }
                 )
             store.close()
+            sess.close()
             cached_bundle[f"{label}_{codec}"] = {
                 "clip_id": clip_id,
+                "corpus": corp,
+                "sentence_id": sent_id,
+                "matched_text_sentence": sent_text,
                 "wav": wav_out.name,
+                "model_version": getattr(pred, "model_version", DEFAULT_MODEL_VERSION),
                 "gate_cfg": {
                     "tau_distress": gate_cfg.tau_distress,
                     "tau_hi": gate_cfg.tau_hi,
@@ -211,6 +257,9 @@ def prepare_assets(root: Path) -> Path:
                     "quad_min_p_distress": gate_cfg.quad_min_p_distress,
                     "max_norm_entropy": gate_cfg.max_norm_entropy,
                     "entropy_abstain_floor": gate_cfg.entropy_abstain_floor,
+                    "cusum_threshold": gate_cfg.cusum_threshold,
+                    "cusum_drift": gate_cfg.cusum_drift,
+                    "cusum_prior": gate_cfg.cusum_prior,
                 },
                 "trace": trace,
             }

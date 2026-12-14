@@ -6,6 +6,8 @@ audit-reproducible and SafetyGate AST mutation stays focused on safety invariant
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from dataclasses import dataclass
 
@@ -37,6 +39,10 @@ class CrmPolicyConfig:
                 raise ValueError(f"{name} must be an int (got {val!r})")
         if self.cooloff_days < 1:
             raise ValueError(f"cooloff_days must be >= 1 (got {self.cooloff_days})")
+        if self.cooloff_days >= self.npa_threshold:
+            raise ValueError(
+                f"Require cooloff_days ({self.cooloff_days}) < npa_threshold ({self.npa_threshold})"
+            )
         if not (0 < self.npa_cliff <= self.npa_threshold - 2):
             raise ValueError(
                 f"Require 0 < npa_cliff ({self.npa_cliff}) <= npa_threshold - 2 ({self.npa_threshold - 2})"
@@ -56,6 +62,32 @@ class CrmPolicyConfig:
             raise ValueError(
                 f"soft_bot_suppression_hours must be finite > 0 (got {self.soft_bot_suppression_hours})"
             )
+
+    def config_hash(self) -> str:
+        """Deterministic 8-hex-char SHA-256 fingerprint of this CrmPolicyConfig."""
+        payload = json.dumps(
+            {
+                "npa_cliff": int(self.npa_cliff),
+                "npa_threshold": int(self.npa_threshold),
+                "cooloff_days": int(self.cooloff_days),
+                "priority_callback_hours": float(self.priority_callback_hours),
+                "same_day_hours": float(self.same_day_hours),
+                "post_threshold_hours": float(self.post_threshold_hours),
+                "soft_bot_suppression_hours": float(self.soft_bot_suppression_hours),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+
+    def policy_version_tag(self) -> str:
+        """Return canonical POLICY_VERSION for defaults, or POLICY_VERSION+<hash> for custom configs."""
+        if self == _DEFAULT_CRM_POLICY:
+            return POLICY_VERSION
+        return f"{POLICY_VERSION}+{self.config_hash()}"
+
+
+_DEFAULT_CRM_POLICY: CrmPolicyConfig = CrmPolicyConfig()
 
 
 def is_valid_dpd_days(dpd_bucket: object) -> bool:
@@ -122,12 +154,13 @@ def resolve_crm_spec(
     prior_lock_id: int | None = None,
 ) -> StagedCrmSpec:
     """Resolve an immutable StagedCrmSpec once for a SafetyGate trigger reason and context."""
-    policy_cfg = cfg or CrmPolicyConfig()
+    policy_cfg = cfg or _DEFAULT_CRM_POLICY
+    policy_ver = policy_cfg.policy_version_tag()
 
     if trigger_reason == "R-CORRUPT-STATE":
         dpd_days = ctx.dpd_bucket if is_valid_dpd_days(ctx.dpd_bucket) else -1
         return StagedCrmSpec(
-            policy_version=POLICY_VERSION,
+            policy_version=policy_ver,
             code="STAGE_TECH_FALLBACK_HUMAN_HANDOFF",
             endpoint="POST /ops/telemetry-fallback-incident",
             queue_tier="TIER2_TECH_FALLBACK",
@@ -140,6 +173,8 @@ def resolve_crm_spec(
             cool_off_days=None,
             callback_sla_hours=None,
             policy_eligibility_check_required=False,
+            call_id=ctx.call_id,
+            borrower_token=ctx.borrower_token,
         )
 
     if not is_valid_dpd_days(ctx.dpd_bucket):
@@ -148,7 +183,7 @@ def resolve_crm_spec(
 
     if trigger_reason == "R-PERSISTENT-UNCERTAINTY":
         return StagedCrmSpec(
-            policy_version=POLICY_VERSION,
+            policy_version=policy_ver,
             code="STAGE_CALL_HANDOFF_RETRY_CLEARER_LINE",
             endpoint="POST /callbacks/retry-clearer-line",
             queue_tier="TIER2_LOW_SNR_QA",
@@ -161,11 +196,13 @@ def resolve_crm_spec(
             cool_off_days=None,
             callback_sla_hours=None,
             policy_eligibility_check_required=False,
+            call_id=ctx.call_id,
+            borrower_token=ctx.borrower_token,
         )
 
     if trigger_reason == "R-DEESCALATION-FAILED":
         return StagedCrmSpec(
-            policy_version=POLICY_VERSION,
+            policy_version=policy_ver,
             code="STAGE_SUPERVISOR_WARM_TRANSFER",
             endpoint="POST /supervisors/warm-transfer-escalation",
             queue_tier="TIER1_SUPERVISOR_ESCALATION",
@@ -178,11 +215,13 @@ def resolve_crm_spec(
             cool_off_days=None,
             callback_sla_hours=None,
             policy_eligibility_check_required=False,
+            call_id=ctx.call_id,
+            borrower_token=ctx.borrower_token,
         )
 
     if trigger_reason == "R-ACCOUNT-LOCK":
         return StagedCrmSpec(
-            policy_version=POLICY_VERSION,
+            policy_version=policy_ver,
             code="STAGE_EXISTING_LOCK_SPECIALIST_ROUTING",
             endpoint="POST /specialists/route-existing-protected-account",
             queue_tier="TIER1_URGENT_DISTRESS",
@@ -196,12 +235,14 @@ def resolve_crm_spec(
             callback_sla_hours=None,
             policy_eligibility_check_required=False,
             prior_lock_id=prior_lock_id,
+            call_id=ctx.call_id,
+            borrower_token=ctx.borrower_token,
         )
 
     if trigger_reason == "R-HARDSHIP":
         if dpd > policy_cfg.npa_threshold or not ctx.hardship_eligible:
             return StagedCrmSpec(
-                policy_version=POLICY_VERSION,
+                policy_version=policy_ver,
                 code="LOG_HARDSHIP_REQUEST_FOR_CREDIT_REVIEW",
                 endpoint="POST /crm/log-hardship-credit-review",
                 queue_tier="NONE",
@@ -214,9 +255,11 @@ def resolve_crm_spec(
                 cool_off_days=None,
                 callback_sla_hours=None,
                 policy_eligibility_check_required=True,
+                call_id=ctx.call_id,
+                borrower_token=ctx.borrower_token,
             )
         return StagedCrmSpec(
-            policy_version=POLICY_VERSION,
+            policy_version=policy_ver,
             code="SURFACE_POLICY_APPROVED_HARDSHIP_OPTIONS",
             endpoint="POST /crm/surface-approved-restructuring-options",
             queue_tier="NONE",
@@ -229,6 +272,8 @@ def resolve_crm_spec(
             cool_off_days=None,
             callback_sla_hours=None,
             policy_eligibility_check_required=True,
+            call_id=ctx.call_id,
+            borrower_token=ctx.borrower_token,
         )
 
     if trigger_reason == "R-DISTRESS":
@@ -238,7 +283,7 @@ def resolve_crm_spec(
         if dpd > policy_cfg.npa_threshold:
             confirmed_ttl = policy_cfg.post_threshold_hours * 3600.0
             return StagedCrmSpec(
-                policy_version=POLICY_VERSION,
+                policy_version=policy_ver,
                 code="STAGE_POST_THRESHOLD_HARDSHIP_REVIEW",
                 endpoint="POST /specialists/post-threshold-hardship-review",
                 queue_tier="TIER1_URGENT_DISTRESS",
@@ -251,12 +296,14 @@ def resolve_crm_spec(
                 cool_off_days=None,
                 callback_sla_hours=policy_cfg.post_threshold_hours,
                 policy_eligibility_check_required=True,
+                call_id=ctx.call_id,
+                borrower_token=ctx.borrower_token,
             )
 
         if dpd >= policy_cfg.npa_threshold - 1:
             confirmed_ttl = policy_cfg.same_day_hours * 3600.0
             return StagedCrmSpec(
-                policy_version=POLICY_VERSION,
+                policy_version=policy_ver,
                 code="STAGE_SAME_DAY_HARDSHIP_SPECIALIST_REVIEW",
                 endpoint="POST /specialists/same-day-hardship-review",
                 queue_tier="TIER1_URGENT_DISTRESS",
@@ -269,12 +316,14 @@ def resolve_crm_spec(
                 cool_off_days=None,
                 callback_sla_hours=policy_cfg.same_day_hours,
                 policy_eligibility_check_required=True,
+                call_id=ctx.call_id,
+                borrower_token=ctx.borrower_token,
             )
 
         if dpd >= effective_cliff:
             confirmed_ttl = policy_cfg.priority_callback_hours * 3600.0
             return StagedCrmSpec(
-                policy_version=POLICY_VERSION,
+                policy_version=policy_ver,
                 code="STAGE_PRIORITY_HARDSHIP_CALLBACK",
                 endpoint="POST /specialists/priority-hardship-callback",
                 queue_tier="TIER1_URGENT_DISTRESS",
@@ -283,15 +332,17 @@ def resolve_crm_spec(
                 hardship_eligible=ctx.hardship_eligible,
                 soft_lock_ttl_sec=min(soft_default_sec, confirmed_ttl),
                 confirmed_lock_ttl_sec=confirmed_ttl,
-                confirmed_lock_mode="CONFIRMED_HARD_COOLOFF",
+                confirmed_lock_mode="CONFIRMED_PRIORITY_CALLBACK",
                 cool_off_days=None,
                 callback_sla_hours=policy_cfg.priority_callback_hours,
                 policy_eligibility_check_required=True,
+                call_id=ctx.call_id,
+                borrower_token=ctx.borrower_token,
             )
 
         confirmed_ttl = policy_cfg.cooloff_days * 86400.0
         return StagedCrmSpec(
-            policy_version=POLICY_VERSION,
+            policy_version=policy_ver,
             code="STAGE_COOLING_OFF_AND_HARDSHIP_TICKET",
             endpoint="POST /dialer/suppress-and-hardship-ticket",
             queue_tier="TIER1_URGENT_DISTRESS",
@@ -304,6 +355,8 @@ def resolve_crm_spec(
             cool_off_days=policy_cfg.cooloff_days,
             callback_sla_hours=None,
             policy_eligibility_check_required=True,
+            call_id=ctx.call_id,
+            borrower_token=ctx.borrower_token,
         )
 
     raise ValueError(f"Unsupported CRM trigger_reason={trigger_reason!r}")

@@ -16,7 +16,13 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from runtime.audio_dsp import SR_8K, apply_telephony_bandpass_8k
+from runtime.audio_dsp import (
+    SR_8K,
+    apply_telephony_bandpass_8k,
+    g711_alaw_codec,
+    sanitize_headroom_8k,
+    select_active_2_5s_window,
+)
 
 
 def find_ffmpeg_exe() -> str | None:
@@ -50,28 +56,66 @@ def apply_amrnb_codec_8k(
     bitrate: str = "4.75k",
     ffmpeg_exe: str | None = None,
 ) -> np.ndarray:
-    """Encode & decode 8 kHz float32 audio through real CELP libopencore_amrnb via ffmpeg."""
+    """Encode & decode 8 kHz float32 audio through real CELP libopencore_amrnb via RAM pipes (zero disk writes)."""
     ff = ffmpeg_exe or find_ffmpeg_exe()
     if not ff:
         raise RuntimeError("ffmpeg.exe not found; run `winget install Gyan.FFmpeg`")
     x = np.clip(np.asarray(pcm_8k, dtype=np.float32).reshape(-1), -1.0, 1.0)
-    with tempfile.TemporaryDirectory() as td:
-        in_wav = Path(td) / "in.wav"
-        amr_file = Path(td) / "out.amr"
-        out_wav = Path(td) / "out.wav"
-        sf.write(in_wav, x, SR_8K, subtype="PCM_16")
-        subprocess.run(
-            [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(in_wav), "-ar", "8000", "-ac", "1", "-c:a", "libopencore_amrnb", "-b:a", bitrate, str(amr_file)],
-            check=True,
-        )
-        subprocess.run(
-            [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(amr_file), "-ar", "8000", "-ac", "1", str(out_wav)],
-            check=True,
-        )
-        y, _ = sf.read(out_wav, dtype="float32", always_2d=False)
+    if len(x) == 0:
+        return x
+    pcm16 = np.round(x * 32767.0).astype("<i2").tobytes()
+    enc = subprocess.run(
+        [
+            ff,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            str(SR_8K),
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-c:a",
+            "libopencore_amrnb",
+            "-b:a",
+            bitrate,
+            "-f",
+            "amr",
+            "pipe:1",
+        ],
+        input=pcm16,
+        capture_output=True,
+        check=True,
+    )
+    dec = subprocess.run(
+        [
+            ff,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "amr",
+            "-i",
+            "pipe:0",
+            "-f",
+            "f32le",
+            "-ar",
+            str(SR_8K),
+            "-ac",
+            "1",
+            "pipe:1",
+        ],
+        input=enc.stdout,
+        capture_output=True,
+        check=True,
+    )
+    y = np.frombuffer(dec.stdout, dtype="<f4").copy()
     if len(y) >= len(x):
-        return y[: len(x)].astype(np.float32)
-    return np.pad(y, (0, len(x) - len(y))).astype(np.float32)
+        return np.clip(y[: len(x)], -0.9999, 0.9999).astype(np.float32)
+    return np.clip(np.pad(y, (0, len(x) - len(y))), -0.9999, 0.9999).astype(np.float32)
 
 
 def add_modulated_babble_noise(pcm_8k: np.ndarray, snr_db: float, rng: np.random.Generator) -> np.ndarray:
@@ -87,7 +131,22 @@ def add_modulated_babble_noise(pcm_8k: np.ndarray, snr_db: float, rng: np.random
     sig_rms = float(np.sqrt(np.mean(pcm_8k * pcm_8k) + 1e-12))
     bab_rms = float(np.sqrt(np.mean(babble * babble) + 1e-12))
     target_noise_rms = sig_rms / (10.0 ** (snr_db / 20.0))
-    return np.clip(pcm_8k + babble * (target_noise_rms / bab_rms), -1.0, 1.0).astype(np.float32)
+    return np.clip(pcm_8k + babble * (target_noise_rms / bab_rms), -0.9999, 0.9999).astype(np.float32)
+
+
+def degrade_g711_alaw_50_50(
+    pcm_8k: np.ndarray,
+    is_clean: bool,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic G.711 A-law + SNR mix returning aligned (2.5s @ 8kHz, 2.5s @ 16kHz) active windows."""
+    bp = apply_telephony_bandpass_8k(sanitize_headroom_8k(pcm_8k))
+    cod = g711_alaw_codec(bp)
+    snr_db = float(rng.uniform(28.0, 36.0)) if is_clean else float(rng.uniform(8.0, 16.0))
+    sig_rms = float(np.sqrt(np.mean(cod * cod) + 1e-12))
+    noise = rng.normal(0.0, sig_rms / (10.0 ** (snr_db / 20.0)), size=len(cod)).astype(np.float32)
+    noisy = np.clip(cod + noise, -1.0, 1.0).astype(np.float32)
+    return select_active_2_5s_window(noisy)
 
 
 def apply_burst_packet_loss(pcm_8k: np.ndarray, loss_rate: float = 0.03, frame_ms: int = 20, rng: np.random.Generator | None = None) -> np.ndarray:

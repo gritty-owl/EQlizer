@@ -15,46 +15,51 @@ from pathlib import Path
 import numpy as np
 from sklearn.metrics import average_precision_score, roc_auc_score
 
+from eval.degrade import degrade_g711_alaw_50_50
 from eval.metrics import (
     concordance_correlation_coefficient,
     speaker_bootstrap_ci,
     unweighted_average_recall,
 )
 from runtime.audio_dsp import SR_8K, select_active_2_5s_window
+from runtime.loader import load_runtime_gate_config, load_runtime_stack
 from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
 from train.run_tier0_pipeline import _degrade_8k, _load_wav_8k
 
 
-def _load_deployed_tau(root: Path, default_tau: float = 0.35) -> float:
-    sweep_p = root / "eval" / "operating_point_sweep.json"
-    if sweep_p.exists():
-        d = json.loads(sweep_p.read_text(encoding="utf-8"))
-        if "deployed_tau_distress" in d:
-            return float(d["deployed_tau_distress"])
-        sel = d.get("selected_val_operating_point", {})
-        if "tau" in sel:
-            return float(sel["tau"])
-    return default_tau
+def _load_deployed_tau(root: Path, models_dir: Path | None = None) -> float:
+    mdir = models_dir or (root / "models")
+    return float(
+        load_runtime_gate_config(
+            mdir,
+            fallback_sweep_json=root / "eval" / "operating_point_sweep.json",
+        ).tau_distress
+    )
 
 
 def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> dict:
     root = manifest_csv.resolve().parents[2]
-    deployed_tau = _load_deployed_tau(root)
+    deployed_tau = _load_deployed_tau(root, models_dir=models_dir)
 
     with manifest_csv.open("r", encoding="utf-8") as f:
         base_rows = list(csv.DictReader(f))
 
-    priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
-    priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
     dual_path = models_dir / "dual_branch_fp32.onnx"
     use_db = dual_path.exists()
-    pred = (
-        OnnxDualBranchPredictor(dual_path, n_threads=2)
-        if use_db
-        else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
-    )
+    if use_db and (models_dir / "ensemble_config.json").exists():
+        stack = load_runtime_stack(models_dir, n_threads=2)
+        priors = stack.priors
+        pred = stack.predictor
+    else:
+        priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
+        priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
+        pred = (
+            OnnxDualBranchPredictor(dual_path, n_threads=2)
+            if use_db
+            else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
+        )
 
     cache_file = manifest_csv.parent / "features_cache_8k.npz"
     cached_X = cached_M = None
@@ -76,8 +81,16 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
     if not cache_aligned:
         te_pairs = [(i, r) for i, r in enumerate(base_rows) if r["split"] == "test"]
 
-    ext = None if cache_aligned else OpenSmileEGemapsExtractor(sample_rate=SR_8K)
+    use_ssl = bool(use_db and getattr(pred, "has_ssl_specialist", False))
+    ext = (
+        stack.egemaps_extractor
+        if (use_db and (models_dir / "ensemble_config.json").exists())
+        else (None if cache_aligned and not use_ssl else OpenSmileEGemapsExtractor(sample_rate=SR_8K))
+    )
+    if ext is None and use_ssl:
+        ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
     rng = np.random.default_rng(999)
+    rng_ssl = np.random.default_rng(3026)
     dummy_w8 = np.zeros(20_000, dtype=np.float32)
     dummy_w16 = np.zeros(40_000, dtype=np.float32)
 
@@ -93,9 +106,22 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
 
     y_cls, y_a, y_v, y_bin, p_cls, p_probs, p_a, p_v, p_dis = [], [], [], [], [], [], [], [], []
     spks, genders, ages, corpora = [], [], [], []
+    aligned_ssl_eval = False
 
     for pos, (c_i, r) in enumerate(te_pairs):
-        if cache_aligned and te_X_cold is not None:
+        if use_ssl and ext is not None and Path(r["wav_path"]).exists():
+            aligned_ssl_eval = True
+            w8_s, w16_s = degrade_g711_alaw_50_50(
+                _load_wav_8k(r["wav_path"], apply_peak_norm=False),
+                is_clean=(pos % 2 == 0),
+                rng=rng_ssl,
+            )
+            f88_s = np.nan_to_num(ext.extract(w8_s), nan=0.0)
+            n93 = PriorClampedNormaliser(priors).transform(f88_s, is_voiced=True)
+            out = pred.predict(w8_s, w16_s, n93)
+            a, v, probs = out[0], out[1], out[2]
+            d_prob = float(out[3]) if len(out) >= 4 else float(probs[4])
+        elif cache_aligned and te_X_cold is not None:
             n93 = te_X_cold[pos]
             if use_db:
                 out = pred.predict_from_features(n93, cached_M[c_i])
@@ -215,17 +241,25 @@ def run_fairness_audit(manifest_csv: Path, models_dir: Path, out_json: Path) -> 
     en_mask = (corpora_a == "CREMA-D") | (corpora_a == "RAVDESS")
     hi_mask = corpora_a == "IITKGP-SEHSC"
 
-    model_label = (
-        "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble"
-        if (use_db and getattr(pred, "has_gbdt_ensemble", False))
-        else ("dual_branch_fp32.onnx" if use_db else "tier0_egemaps_fp32.onnx")
-    )
+    ssl_name = getattr(pred, "ssl_onnx_name", None) or "ssl_pstn_6l_fp32.onnx"
+    aux_name = getattr(pred, "aux_db_onnx_name", None) or "dual_branch_stage_c_fp32.onnx"
+    if use_db and getattr(pred, "has_ssl_specialist", False) and getattr(pred, "has_gbdt_ensemble", False):
+        model_label = f"dual_branch_fp32.onnx + {ssl_name} + egemaps_gbdt_onnx_ensemble"
+    elif use_db and getattr(pred, "has_ssl_specialist", False):
+        model_label = f"dual_branch_fp32.onnx + {ssl_name}"
+    elif use_db and getattr(pred, "has_aux_dual_branch", False) and getattr(pred, "has_gbdt_ensemble", False):
+        model_label = f"dual_branch_fp32.onnx + {aux_name} + egemaps_gbdt_onnx_ensemble"
+    elif use_db and getattr(pred, "has_gbdt_ensemble", False):
+        model_label = "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble"
+    else:
+        model_label = "dual_branch_fp32.onnx" if use_db else "tier0_egemaps_fp32.onnx"
 
     # Report unpooled public EN gender as top-level `gender` (avoiding Simpson's paradox mixing 5-class EN + 4-class HI)
     en_gender_summary = _summarize_group(genders_a, subset_mask=en_mask if np.any(en_mask) else None)
     report: dict = {
         "model_used": model_label,
         "normaliser_mode": "per_clip_cold_start_zero_cross_clip_leakage",
+        "branch_noise_alignment": "shared_waveform_aligned" if aligned_ssl_eval else "cached_features_no_ssl",
         "deployed_tau_distress": round(deployed_tau, 4),
         "gender": en_gender_summary,
         "age_band": _summarize_group(ages_a, subset_mask=en_mask if np.any(en_mask) else None),

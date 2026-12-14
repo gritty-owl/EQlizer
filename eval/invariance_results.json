@@ -1,33 +1,33 @@
 {
-  "model_used": "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble",
+  "model_used": "dual_branch_fp32.onnx + ssl_pstn_6l_fp32.onnx + egemaps_gbdt_onnx_ensemble",
   "n_test_matched_clips": 192,
   "n_test_speakers": 14,
   "n_unique_sentences": 12,
   "matched_text_ablation": {
     "text_only_baseline_uar": 0.25,
-    "eqlizer_promoted_uar": 0.4289,
-    "eqlizer_tier0_uar": 0.4249,
-    "uar_gain_over_text": 0.1789
+    "eqlizer_promoted_uar": 0.4723,
+    "eqlizer_tier0_uar": 0.379,
+    "uar_gain_over_text": 0.2223
   },
   "time_reversed_stability": {
-    "arousal_forward_vs_reversed_pearson_r": 0.9167
+    "arousal_forward_vs_reversed_pearson_r": 0.8454
   },
   "lexical_sentence_probe": {
     "chance_accuracy": 0.0833,
-    "pre_grl_raw_egemaps93_accuracy": 0.5,
-    "post_grl_probe_accuracy": 0.2083,
-    "ratio_to_chance": 2.5,
-    "relative_excess_leakage_reduction_pct": 70.0
+    "pre_grl_raw_egemaps93_accuracy": 0.5156,
+    "post_grl_probe_accuracy": 0.2135,
+    "ratio_to_chance": 2.562,
+    "relative_excess_leakage_reduction_pct": 69.88
   },
   "bottleneck_128d_grl_ablation": {
     "bottleneck_dim": 128,
     "ablation_architecture": "Tier0EGemapsMLP_128d_bottleneck",
     "chance_accuracy": 0.0833,
     "no_grl_lambda0_probe_accuracy": 0.4683,
-    "with_grl_probe_accuracy": 0.358,
-    "bottleneck_excess_leakage_reduction_pct": 28.64,
-    "no_grl_test_uar": 0.3949,
-    "with_grl_test_uar": 0.4047,
+    "with_grl_probe_accuracy": 0.3395,
+    "bottleneck_excess_leakage_reduction_pct": 33.45,
+    "no_grl_test_uar": 0.439,
+    "with_grl_test_uar": 0.4146,
     "note": "Controlled lambda=0 vs lambda=0.35 GRL ablation on the standalone Tier-0 128-d neural bottleneck; the promoted runtime ensemble combines Dual-Branch NN with HistGBDT ONNX heads."
   }
 }

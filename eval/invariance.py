@@ -21,6 +21,7 @@ from sklearn.linear_model import LogisticRegression
 
 from eval.metrics import unweighted_average_recall
 from runtime.audio_dsp import SR_8K, select_active_2_5s_window
+from runtime.loader import load_runtime_stack
 from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
@@ -247,17 +248,23 @@ def run_invariance_suite(
     tr_rows = _stratified_speaker_sample(tr_pool, limit=480)
     te_rows = _stratified_speaker_sample(te_pool, limit=max_test_clips)
 
-    priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
-    priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
     dual_path = models_dir / "dual_branch_fp32.onnx"
     tier0_path = models_dir / "tier0_egemaps_fp32.onnx"
-    pred = (
-        OnnxDualBranchPredictor(dual_path, n_threads=2)
-        if dual_path.exists()
-        else OnnxTier0Predictor(tier0_path, n_threads=2)
-    )
+    if dual_path.exists() and (models_dir / "ensemble_config.json").exists():
+        stack = load_runtime_stack(models_dir, n_threads=2)
+        priors = stack.priors
+        pred = stack.predictor
+        ext = stack.egemaps_extractor
+    else:
+        priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
+        priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
+        pred = (
+            OnnxDualBranchPredictor(dual_path, n_threads=2)
+            if dual_path.exists()
+            else OnnxTier0Predictor(tier0_path, n_threads=2)
+        )
+        ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
     tier0_pred = OnnxTier0Predictor(tier0_path, n_threads=2) if (dual_path.exists() and tier0_path.exists()) else None
-    ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
     rng = np.random.default_rng(777)
 
     # 1. Matched-text ablation + 2. Time-reversed stability on speaker-stratified held-out test clips
@@ -345,11 +352,18 @@ def run_invariance_suite(
 
     bottleneck_ablation = run_grl_bottleneck_ablation(manifest_csv, models_dir)
 
-    model_used = (
-        "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble"
-        if (dual_path.exists() and getattr(pred, "has_gbdt_ensemble", False))
-        else ("dual_branch_fp32.onnx" if dual_path.exists() else "tier0_egemaps_fp32.onnx")
-    )
+    ssl_name = getattr(pred, "ssl_onnx_name", None) or "ssl_pstn_6l_fp32.onnx"
+    aux_name = getattr(pred, "aux_db_onnx_name", None) or "dual_branch_stage_c_fp32.onnx"
+    if dual_path.exists() and getattr(pred, "has_ssl_specialist", False) and getattr(pred, "has_gbdt_ensemble", False):
+        model_used = f"dual_branch_fp32.onnx + {ssl_name} + egemaps_gbdt_onnx_ensemble"
+    elif dual_path.exists() and getattr(pred, "has_ssl_specialist", False):
+        model_used = f"dual_branch_fp32.onnx + {ssl_name}"
+    elif dual_path.exists() and getattr(pred, "has_aux_dual_branch", False) and getattr(pred, "has_gbdt_ensemble", False):
+        model_used = f"dual_branch_fp32.onnx + {aux_name} + egemaps_gbdt_onnx_ensemble"
+    elif dual_path.exists() and getattr(pred, "has_gbdt_ensemble", False):
+        model_used = "dual_branch_fp32.onnx + egemaps_gbdt_onnx_ensemble"
+    else:
+        model_used = "dual_branch_fp32.onnx" if dual_path.exists() else "tier0_egemaps_fp32.onnx"
     results = {
         "model_used": model_used,
         "n_test_matched_clips": len(te_rows),

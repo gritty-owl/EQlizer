@@ -32,12 +32,36 @@ from runtime.crm_policy import (
     is_valid_dpd_days,
     resolve_crm_spec,
 )
-from runtime.schemas import GateContext, GateDecision, LoanType, QueueTier, StagedCrmSpec, WindowObservation
+from runtime.schemas import GateContext, GateDecision, LoanType, StagedCrmSpec, WindowObservation
 
 CALLING_WINDOWS_IST: dict[LoanType, tuple[float, float]] = {
     "general_recovery": (8.0, 19.0),
     "microfinance_loan": (9.0, 18.0),
 }
+
+
+_PROMOTABLE_LATCH_REASONS: frozenset[str] = frozenset(
+    {"R-PERSISTENT-UNCERTAINTY", "R-DEESCALATION-FAILED"}
+)
+
+
+def _check_pos_int(val: object, name: str) -> None:
+    if not isinstance(val, int) or isinstance(val, bool) or val < 1:
+        raise ValueError(f"{name} must be an int >= 1 (got {val!r})")
+
+
+def _check_finite_range(
+    val: float,
+    name: str,
+    lo: float,
+    hi: float,
+    low_inclusive: bool,
+) -> None:
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite (got {val!r})")
+    if (low_inclusive and val < lo) or (not low_inclusive and val <= lo) or val > hi:
+        op = ">=" if low_inclusive else ">"
+        raise ValueError(f"{name} must be {op} {lo} and <= {hi} (got {val!r})")
 
 
 @dataclass(frozen=True)
@@ -63,9 +87,70 @@ class GateConfig:
     deescalation_max_windows: int = 25
     deescalation_arousal_drop: float = 0.10
     pause_clarify_thr: float = 0.45
+    silence_decay_windows: int = 4
     dpd_npa_cliff: int = 80
     dpd_npa_threshold: int = 90
     crm_policy: CrmPolicyConfig | None = None
+    cusum_threshold: float = 0.0
+    cusum_drift: float = 0.35
+    cusum_clip: float = 3.0
+    cusum_prior: float = 0.12
+
+    def __post_init__(self) -> None:
+        for val, name in (
+            (self.k_hits, "k_hits"),
+            (self.n_window, "n_window"),
+            (self.hi_streak_req, "hi_streak_req"),
+            (self.quad_streak_req, "quad_streak_req"),
+            (self.max_abstain_streak, "max_abstain_streak"),
+            (self.deescalation_max_windows, "deescalation_max_windows"),
+            (self.silence_decay_windows, "silence_decay_windows"),
+        ):
+            _check_pos_int(val, name)
+        if self.k_hits > self.n_window:
+            raise ValueError(f"k_hits ({self.k_hits}) must be <= n_window ({self.n_window})")
+
+        _check_finite_range(self.tau_distress, "tau_distress", 0.0, 1.0, low_inclusive=False)
+        if not math.isfinite(self.tau_hi) or self.tau_hi > 1.0:
+            raise ValueError(f"tau_hi must be finite <= 1.0 (got {self.tau_hi!r})")
+        if self.tau_distress > self.tau_hi:
+            raise ValueError(f"tau_distress ({self.tau_distress}) must be <= tau_hi ({self.tau_hi})")
+
+        for val, name in (
+            (self.quad_min_p_distress, "quad_min_p_distress"),
+            (self.entropy_abstain_floor, "entropy_abstain_floor"),
+            (self.pause_clarify_thr, "pause_clarify_thr"),
+        ):
+            _check_finite_range(val, name, 0.0, 1.0, low_inclusive=True)
+
+        for val, name in (
+            (self.min_voiced_ratio, "min_voiced_ratio"),
+            (self.max_norm_entropy, "max_norm_entropy"),
+            (self.t_angry, "t_angry"),
+            (self.t_stressed, "t_stressed"),
+            (self.t_resigned, "t_resigned"),
+        ):
+            _check_finite_range(val, name, 0.0, 1.0, low_inclusive=False)
+
+        for val, name in (
+            (self.valence_hi_arousal_thr, "valence_hi_arousal_thr"),
+            (self.arousal_hi_thr, "arousal_hi_thr"),
+            (self.quiet_distress_valence_thr, "quiet_distress_valence_thr"),
+        ):
+            _check_finite_range(val, name, -1.0, 1.0, low_inclusive=True)
+
+        if not math.isfinite(self.min_snr_db):
+            raise ValueError(f"min_snr_db must be finite (got {self.min_snr_db!r})")
+        _check_finite_range(self.deescalation_arousal_drop, "deescalation_arousal_drop", 0.0, 2.0, low_inclusive=True)
+
+        if not math.isfinite(self.cusum_threshold) or self.cusum_threshold < 0.0:
+            raise ValueError(f"cusum_threshold must be finite >= 0.0 (got {self.cusum_threshold})")
+        if not math.isfinite(self.cusum_prior) or self.cusum_prior <= 0.0 or self.cusum_prior >= 1.0:
+            raise ValueError(f"cusum_prior must be finite in (0, 1) (got {self.cusum_prior})")
+        if not math.isfinite(self.cusum_drift) or self.cusum_drift < 0.0:
+            raise ValueError(f"cusum_drift must be finite >= 0.0 (got {self.cusum_drift})")
+        if not math.isfinite(self.cusum_clip) or self.cusum_clip <= 0.0:
+            raise ValueError(f"cusum_clip must be finite > 0.0 (got {self.cusum_clip})")
 
 
 def is_within_calling_window(loan_type: LoanType, ist_hour: float) -> bool:
@@ -82,16 +167,6 @@ def _normalized_entropy(probs: tuple[float, float, float, float, float]) -> floa
         if p > 0.0:
             h -= p * math.log(p)
     return h / math.log(5.0)
-
-
-def _queue_tier_for_reason(reason: str) -> QueueTier:
-    if reason == "R-PERSISTENT-UNCERTAINTY":
-        return "TIER2_LOW_SNR_QA"
-    if reason == "R-CORRUPT-STATE":
-        return "TIER2_TECH_FALLBACK"
-    if reason == "R-DEESCALATION-FAILED":
-        return "TIER1_SUPERVISOR_ESCALATION"
-    return "TIER1_URGENT_DISTRESS"
 
 
 class SafetyGate:
@@ -134,6 +209,17 @@ class SafetyGate:
         self._abstain_streak: int = 0
         self._deesc_windows: int = 0
         self._deesc_start_arousal: float | None = None
+        self._cusum: float = 0.0
+        self._promo_cusum: float = 0.0
+        self._silence_streak: int = 0
+        self._promo_silence_streak: int = 0
+
+    def _update_cusum(self, cur: float, p_dis: float) -> float:
+        pc = min(max(p_dis, 1e-4), 1.0 - 1e-4)
+        prior_lo = math.log(self.cfg.cusum_prior / (1.0 - self.cfg.cusum_prior))
+        llr = math.log(pc / (1.0 - pc)) - prior_lo - self.cfg.cusum_drift
+        llr = min(max(llr, -self.cfg.cusum_clip), self.cfg.cusum_clip)
+        return max(0.0, cur + llr)
 
     def _latch(self, reason: str, persist_account_lock: bool) -> None:
         if not self.latched:
@@ -152,11 +238,11 @@ class SafetyGate:
         return (reason,)
 
     def _resolve_latched_spec(self, ctx: GateContext) -> StagedCrmSpec:
+        if not is_valid_dpd_days(ctx.dpd_bucket):
+            return resolve_crm_spec("R-CORRUPT-STATE", ctx, self._crm_cfg, prior_lock_id=self.prior_lock_id)
         if self._latched_spec is not None:
             return self._latched_spec
         reason = self.latch_reason or "R-DISTRESS"
-        if not is_valid_dpd_days(ctx.dpd_bucket):
-            reason = "R-CORRUPT-STATE"
         spec = resolve_crm_spec(reason, ctx, self._crm_cfg, prior_lock_id=self.prior_lock_id)
         self._latched_spec = spec
         return spec
@@ -166,15 +252,14 @@ class SafetyGate:
         ctx: GateContext,
         lock_transition_triggered: bool = False,
     ) -> GateDecision:
-        reason = self.latch_reason or "R-DISTRESS"
         spec = self._resolve_latched_spec(ctx)
         return GateDecision(
             action="hand off to a human agent",
             reason_codes=self._latch_reason_codes(),
             latched_in_call=True,
             account_locked_sqlite=self.account_locked,
-            queue_tier=_queue_tier_for_reason(reason),
-            uncertainty_badge=(reason == "R-PERSISTENT-UNCERTAINTY"),
+            queue_tier=spec.queue_tier,
+            uncertainty_badge=(spec.trigger_reason == "R-PERSISTENT-UNCERTAINTY"),
             crm_staged_action=spec.code,
             policy_eligibility_check_required=spec.policy_eligibility_check_required,
             deescalation_windows_active=self._deesc_windows,
@@ -225,25 +310,45 @@ class SafetyGate:
             or (obs.valence <= self.cfg.quiet_distress_valence_thr)
         )
 
-    def _try_promote_uncertainty_to_distress(self, obs: WindowObservation, ctx: GateContext) -> GateDecision:
-        """Narrow one-time promotion from R-PERSISTENT-UNCERTAINTY to R-DISTRESS on clear acute speech."""
+    def _try_promote_to_distress(self, obs: WindowObservation, ctx: GateContext) -> GateDecision:
+        """One-time borrower-risk promotion from R-PERSISTENT-UNCERTAINTY or R-DEESCALATION-FAILED to R-DISTRESS."""
+        if not is_valid_dpd_days(ctx.dpd_bucket):
+            return self._latched_decision(ctx)
+
         if (
-            not is_valid_dpd_days(ctx.dpd_bucket)
-            or not math.isfinite(obs.voiced_ratio)
-            or obs.voiced_ratio < self.cfg.min_voiced_ratio
+            not math.isfinite(obs.voiced_ratio)
+            or obs.voiced_ratio < 0.0
             or obs.voiced_ratio > 1.0
-            or not self._is_valid_active_obs(obs)
         ):
+            return self._latched_decision(ctx)
+
+        if obs.voiced_ratio < self.cfg.min_voiced_ratio:
+            self._promo_silence_streak += 1
+            if self._promo_silence_streak >= self.cfg.silence_decay_windows:
+                self._promo_hist.clear()
+                self._promo_hi_streak = 0
+                self._promo_quad_streak = 0
+                self._promo_cusum = 0.0
+            return self._latched_decision(ctx)
+
+        self._promo_silence_streak = 0
+        if not self._is_valid_active_obs(obs):
             return self._latched_decision(ctx)
 
         if obs.snr_db < self.cfg.min_snr_db:
             self._promo_hi_streak = 0
             self._promo_quad_streak = 0
+            self._promo_cusum = 0.0
             return self._latched_decision(ctx)
 
         p_distressed = obs.distress_prob if obs.distress_prob is not None else obs.probs[4]
         is_quad = self._is_quad_distress(obs, p_distressed)
-        if p_distressed >= self.cfg.tau_distress or is_quad:
+        cusum_enabled = self.cfg.cusum_threshold > 0.0
+        if cusum_enabled:
+            self._promo_cusum = self._update_cusum(self._promo_cusum, p_distressed)
+        cusum_hit = cusum_enabled and self._promo_cusum >= self.cfg.cusum_threshold
+
+        if p_distressed >= self.cfg.tau_distress or is_quad or cusum_hit:
             self._promo_hist.append(p_distressed)
             if p_distressed >= self.cfg.tau_hi:
                 self._promo_hi_streak += 1
@@ -259,10 +364,12 @@ class SafetyGate:
                 hits >= self.cfg.k_hits
                 or self._promo_hi_streak >= self.cfg.hi_streak_req
                 or self._promo_quad_streak >= self.cfg.quad_streak_req
+                or cusum_hit
             ):
+                prior_reason = self.latch_reason or "R-PERSISTENT-UNCERTAINTY"
                 self.latch_reason = "R-DISTRESS"
                 self._promoted = True
-                self._promoted_from = "R-PERSISTENT-UNCERTAINTY"
+                self._promoted_from = prior_reason
                 self.account_locked = True
                 self._latched_spec = None
                 return self._latched_decision(ctx, lock_transition_triggered=True)
@@ -287,15 +394,14 @@ class SafetyGate:
                 queue_tier="NONE",
                 uncertainty_badge=False,
             )
-        reason = self.latch_reason or "R-DISTRESS"
         spec = self._resolve_latched_spec(ctx)
         return GateDecision(
             action=action,  # type: ignore[arg-type]
             reason_codes=(wrapper_code,) + self._latch_reason_codes(),
             latched_in_call=True,
             account_locked_sqlite=self.account_locked,
-            queue_tier=_queue_tier_for_reason(reason),
-            uncertainty_badge=False,
+            queue_tier=spec.queue_tier,
+            uncertainty_badge=(spec.trigger_reason == "R-PERSISTENT-UNCERTAINTY"),
             crm_staged_action=spec.code,
             policy_eligibility_check_required=spec.policy_eligibility_check_required,
             deescalation_windows_active=self._deesc_windows,
@@ -313,8 +419,8 @@ class SafetyGate:
 
         # 3. Irreversible post-latch guard MUST precede silence & uncertainty checks
         if self.latched:
-            if self.latch_reason == "R-PERSISTENT-UNCERTAINTY" and not self._promoted:
-                return self._try_promote_uncertainty_to_distress(obs, ctx)
+            if self.latch_reason in _PROMOTABLE_LATCH_REASONS and not self._promoted:
+                return self._try_promote_to_distress(obs, ctx)
             return self._latched_decision(ctx)
 
         # 4. Validate dpd_bucket and voiced_ratio finiteness/bounds BEFORE silence comparison
@@ -329,6 +435,15 @@ class SafetyGate:
             return self._fail_closed_corrupt(ctx)
 
         if obs.voiced_ratio < self.cfg.min_voiced_ratio:
+            self._silence_streak += 1
+            if self._silence_streak >= self.cfg.silence_decay_windows:
+                self._hist.clear()
+                self._hi_streak = 0
+                self._quad_streak = 0
+                self._abstain_streak = 0
+                self._cusum = 0.0
+                self._deesc_windows = 0
+                self._deesc_start_arousal = None
             return GateDecision(
                 action="continue",
                 reason_codes=("R-SILENCE-WAIT",),
@@ -339,6 +454,8 @@ class SafetyGate:
                 deescalation_windows_active=self._deesc_windows,
             )
 
+        self._silence_streak = 0
+
         # 5. Active-speech strict finiteness, bounds & simplex validation
         if not self._is_valid_active_obs(obs):
             return self._fail_closed_corrupt(ctx)
@@ -348,8 +465,18 @@ class SafetyGate:
 
         # 6. Acute distress evaluation BEFORE uncertainty abstention (sobbing-safe!)
         is_quad_distress = self._is_quad_distress(obs, p_distressed)
+        cusum_enabled = self.cfg.cusum_threshold > 0.0
+        low_snr_non_acute = (
+            obs.snr_db < self.cfg.min_snr_db
+            and p_distressed < self.cfg.tau_distress
+            and not is_quad_distress
+        )
+        if cusum_enabled:
+            self._cusum = self._update_cusum(self._cusum, p_distressed)
+        cusum_hit = cusum_enabled and not low_snr_non_acute and self._cusum >= self.cfg.cusum_threshold
+        cusum_cand = cusum_enabled and not low_snr_non_acute and self._cusum >= 0.5 * self.cfg.cusum_threshold
 
-        if p_distressed >= self.cfg.tau_distress or is_quad_distress:
+        if p_distressed >= self.cfg.tau_distress or is_quad_distress or cusum_cand:
             self._abstain_streak = 0
             self._hist.append(p_distressed)
             if p_distressed >= self.cfg.tau_hi:
@@ -366,6 +493,7 @@ class SafetyGate:
                 hits >= self.cfg.k_hits
                 or self._hi_streak >= self.cfg.hi_streak_req
                 or self._quad_streak >= self.cfg.quad_streak_req
+                or cusum_hit
             ):
                 self._latch("R-DISTRESS", persist_account_lock=True)
                 return self._latched_decision(ctx, lock_transition_triggered=True)
@@ -389,6 +517,7 @@ class SafetyGate:
             if obs.snr_db < self.cfg.min_snr_db or abstain_entropy:
                 self._hi_streak = 0
                 self._quad_streak = 0
+                self._cusum = 0.0
                 self._abstain_streak += 1
                 if self._abstain_streak >= self.cfg.max_abstain_streak:
                     self._latch("R-PERSISTENT-UNCERTAINTY", persist_account_lock=False)

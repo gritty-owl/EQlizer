@@ -51,6 +51,12 @@ def test_no_reset_or_unlatch_methods_exist() -> None:
     assert SafetyGate(account_locked=True, prior_lock_reason="R-DISTRESS").prior_lock_reason == "R-DISTRESS"
 
 
+def _assert_unlatched_clean(dec) -> None:
+    assert dec.latched_in_call is False
+    assert dec.account_locked_sqlite is False
+    assert dec.uncertainty_badge is False
+
+
 def test_consent_and_loan_type_calling_windows() -> None:
     gate = SafetyGate()
     # Granular consent: recording=True, affect_analysis=False must block inference
@@ -78,6 +84,7 @@ def test_consent_and_loan_type_calling_windows() -> None:
     assert is_within_calling_window("microfinance_loan", 17.99) is True
     assert is_within_calling_window("microfinance_loan", 8.5) is False
     assert is_within_calling_window("microfinance_loan", 18.0) is False
+    assert is_within_calling_window("unknown_loan", 11.0) is False  # type: ignore[arg-type]
 
     dec_mfi = gate.decide(_obs(), _ctx(loan_type="microfinance_loan", ist_hour=8.5))
     assert dec_mfi.action == "BLOCK_OUTSIDE_CALLING_WINDOW"
@@ -111,18 +118,29 @@ def test_consent_and_loan_type_calling_windows() -> None:
     assert d_h_lat.crm_staged_action == exp_h.code
     assert d_h_lat.crm_spec == exp_h
 
-    # Pre-locked call with invalid DPD fails closed gracefully into tech fallback spec
-    g_bad_dpd = SafetyGate(account_locked=True)
+    # Pre-locked call with invalid DPD fails closed gracefully into tech fallback spec (Probe AD: single queue_tier + no stale cache)
+    g_bad_dpd = SafetyGate(account_locked=True, prior_lock_reason="R-DISTRESS", prior_lock_id=11)
     d_bad_dpd = g_bad_dpd.decide(_obs(), _ctx(dpd_bucket=-1))
     assert d_bad_dpd.crm_spec is not None
     assert d_bad_dpd.crm_spec.code == "STAGE_TECH_FALLBACK_HUMAN_HANDOFF"
+    assert d_bad_dpd.queue_tier == "TIER2_TECH_FALLBACK"
+    assert d_bad_dpd.crm_spec.queue_tier == "TIER2_TECH_FALLBACK"
+    assert d_bad_dpd.uncertainty_badge is False
+    d_valid_next = g_bad_dpd.decide(_obs(), _ctx(dpd_bucket=45))
+    assert d_valid_next.crm_spec is not None
+    assert d_valid_next.crm_spec.code == "STAGE_EXISTING_LOCK_SPECIALIST_ROUTING"
+    assert d_valid_next.queue_tier == "TIER1_URGENT_DISTRESS"
 
 
 def test_exact_boundaries_voiced_snr_thresholds() -> None:
     # voiced_ratio == 0.15 is active speech, 0.149 is silence wait; 1.0 is valid active speech
     g1 = SafetyGate()
-    assert g1.decide(_obs(voiced_ratio=0.149), _ctx()).reason_codes == ("R-SILENCE-WAIT",)
-    assert g1.decide(_obs(voiced_ratio=0.15), _ctx()).reason_codes == ("R-NORMAL",)
+    d_sil = g1.decide(_obs(voiced_ratio=0.149), _ctx())
+    assert d_sil.reason_codes == ("R-SILENCE-WAIT",)
+    _assert_unlatched_clean(d_sil)
+    d_act = g1.decide(_obs(voiced_ratio=0.15), _ctx())
+    assert d_act.reason_codes == ("R-NORMAL",)
+    _assert_unlatched_clean(d_act)
     d_valid_bounds = g1.decide(
         _obs(voiced_ratio=1.0, arousal=-1.0, valence=1.0, pause_ratio=0.0, distress_prob=0.0),
         _ctx(dpd_bucket=0),
@@ -165,11 +183,14 @@ def test_exact_boundaries_voiced_snr_thresholds() -> None:
     assert g4.decide(_obs(probs=(0.45, 0.05, 0.45, 0.03, 0.02)), _ctx()).reason_codes == ("R-ELEVATED",)
     assert g4.decide(_obs(probs=(0.45, 0.45, 0.05, 0.03, 0.02)), _ctx()).reason_codes == ("R-ELEVATED",)
     # Angry checked BEFORE resigned when both == 0.45
-    assert g4.decide(_obs(probs=(0.05, 0.05, 0.45, 0.45, 0.0)), _ctx()).reason_codes == ("R-ELEVATED",)
+    d_ang = g4.decide(_obs(probs=(0.05, 0.05, 0.45, 0.45, 0.0)), _ctx())
+    assert d_ang.reason_codes == ("R-ELEVATED",)
+    _assert_unlatched_clean(d_ang)
     # Resigned alone == 0.45 -> offer restructuring w/ policy eligibility flag + DPD > 90 guard (Probe K)
     ctx_el = _ctx(dpd_bucket=45, hardship_eligible=True)
     d_res = SafetyGate().decide(_obs(probs=(0.45, 0.05, 0.03, 0.45, 0.02)), ctx_el)
     assert d_res.action == "offer a restructuring option"
+    _assert_unlatched_clean(d_res)
     assert d_res.policy_eligibility_check_required is True
     assert d_res.crm_spec == resolve_crm_spec("R-HARDSHIP", ctx_el)
     assert d_res.crm_staged_action == "SURFACE_POLICY_APPROVED_HARDSHIP_OPTIONS"
@@ -243,6 +264,7 @@ def test_distress_triggers_and_sobbing_at_low_snr() -> None:
     g_sob = SafetyGate()
     d1 = g_sob.decide(_obs(snr_db=2.0, arousal=0.5, valence=-0.7, probs=(0.02, 0.03, 0.02, 0.03, 0.90)), _ctx())
     assert d1.latched_in_call is False  # single-frame spike does not latch alone
+    _assert_unlatched_clean(d1)
     assert d1.action == "slow down and empathise"
     assert d1.reason_codes == ("R-DISTRESS-CANDIDATE",)
     d2 = g_sob.decide(_obs(snr_db=2.0, arousal=0.5, valence=-0.7, probs=(0.02, 0.03, 0.02, 0.03, 0.90)), _ctx())
@@ -280,6 +302,13 @@ def test_distress_triggers_and_sobbing_at_low_snr() -> None:
     q_probs = (0.20, 0.20, 0.20, 0.10, 0.30)
     assert g_q1.decide(_obs(valence=-0.65, arousal=0.40, probs=q_probs), _ctx()).latched_in_call is False
     assert g_q1.decide(_obs(valence=-0.65, arousal=0.40, probs=q_probs), _ctx()).reason_codes == ("R-DISTRESS",)
+    # Near-miss quadrant boundaries (V <= -0.65 & A >= 0.40 both required when V > -0.75)
+    g_q_miss1 = SafetyGate()
+    assert g_q_miss1.decide(_obs(valence=-0.65, arousal=0.39, probs=q_probs), _ctx()).latched_in_call is False
+    assert g_q_miss1.decide(_obs(valence=-0.65, arousal=0.39, probs=q_probs), _ctx()).latched_in_call is False
+    g_q_miss2 = SafetyGate()
+    assert g_q_miss2.decide(_obs(valence=-0.64, arousal=0.40, probs=q_probs), _ctx()).latched_in_call is False
+    assert g_q_miss2.decide(_obs(valence=-0.64, arousal=0.40, probs=q_probs), _ctx()).latched_in_call is False
 
     # Pure angry (high A, negative V, low p_distressed=0.05) MUST route to de-escalation, NOT latch!
     g_ang = SafetyGate()
@@ -398,9 +427,10 @@ def test_issue2_uncertainty_to_distress_promotion_and_guards() -> None:
     assert d_q2.reason_codes == ("R-DISTRESS", "R-PERSISTENT-UNCERTAINTY")
     assert d_q2.lock_transition_triggered is True
 
-    # 5. R-CORRUPT-STATE and R-DEESCALATION-FAILED MUST NEVER promote
+    # 5. R-CORRUPT-STATE MUST NEVER promote; R-DEESCALATION-FAILED promotes cleanly to R-DISTRESS on clear acute distress!
     g_cor = SafetyGate()
     g_cor.decide(_obs(arousal=float("nan")), _ctx())
+    assert g_cor.decide(hi_obs, _ctx()).reason_codes == ("R-CORRUPT-STATE",)
     d_cor_after = g_cor.decide(hi_obs, _ctx())
     assert d_cor_after.reason_codes == ("R-CORRUPT-STATE",)
     assert g_cor._promoted is False
@@ -408,10 +438,22 @@ def test_issue2_uncertainty_to_distress_promotion_and_guards() -> None:
     g_de = SafetyGate(cfg=GateConfig(deescalation_max_windows=2))
     ang = _obs(arousal=0.60, probs=(0.10, 0.10, 0.65, 0.05, 0.10))
     g_de.decide(ang, _ctx())
-    g_de.decide(ang, _ctx())
+    d_de_latch = g_de.decide(ang, _ctx())
+    assert d_de_latch.reason_codes == ("R-DEESCALATION-FAILED",)
+    assert d_de_latch.account_locked_sqlite is False
+    # Single distress frame does not promote yet; second distress frame promotes via 2-axis borrower-risk lattice
+    d_de_mid = g_de.decide(hi_obs, _ctx())
+    assert d_de_mid.reason_codes == ("R-DEESCALATION-FAILED",)
+    assert d_de_mid.lock_transition_triggered is False
+    d_de_promo = g_de.decide(hi_obs, _ctx())
+    assert d_de_promo.reason_codes == ("R-DISTRESS", "R-DEESCALATION-FAILED")
+    assert d_de_promo.account_locked_sqlite is True
+    assert d_de_promo.lock_transition_triggered is True
+    assert g_de._promoted is True
+    # Subsequent frame keeps promoted provenance with lock_transition_triggered=False
     d_de_after = g_de.decide(hi_obs, _ctx())
-    assert d_de_after.reason_codes == ("R-DEESCALATION-FAILED",)
-    assert g_de._promoted is False
+    assert d_de_after.reason_codes == ("R-DISTRESS", "R-DEESCALATION-FAILED")
+    assert d_de_after.lock_transition_triggered is False
 
 
 def test_dpd_aware_crm_staging_and_cross_call_sqlite_lock() -> None:
@@ -548,3 +590,225 @@ def test_hypothesis_post_latch_invariant(
         _ctx(ist_hour=ist_hour, consent=ConsentFlags(affect_analysis=consent_ok)),
     )
     assert dec.action in SAFE_AFTER_LATCH
+
+
+def test_cusum_sequential_distress_detection() -> None:
+    """Verify GateConfig CUSUM bounds, Page's CUSUM LLR accumulation, low-SNR guard, and Issue-2 promotion."""
+    for bad_cfg in (
+        dict(cusum_threshold=-0.1),
+        dict(cusum_threshold=float("nan")),
+        dict(cusum_prior=0.0),
+        dict(cusum_prior=1.0),
+        dict(cusum_prior=float("nan")),
+        dict(cusum_drift=-0.1),
+        dict(cusum_drift=float("nan")),
+        dict(cusum_clip=0.0),
+        dict(cusum_clip=-1.0),
+        dict(cusum_clip=float("nan")),
+    ):
+        with pytest.raises(ValueError):
+            GateConfig(**bad_cfg)
+    # Valid zero boundaries for threshold/drift
+    assert GateConfig(cusum_threshold=0.0, cusum_drift=0.0, cusum_clip=0.1, cusum_prior=0.5).cusum_drift == 0.0
+
+    cfg = GateConfig(
+        tau_distress=0.60,
+        tau_hi=0.90,
+        k_hits=5,
+        n_window=5,
+        cusum_threshold=2.2,
+        cusum_drift=0.35,
+        cusum_clip=1.5,
+        cusum_prior=0.12,
+    )
+    g = SafetyGate(cfg=cfg)
+    # 1. Calm frame (p=0.05 -> negative LLR) keeps _cusum == 0.0 -> R-NORMAL
+    d0 = g.decide(_obs(distress_prob=0.05), _ctx())
+    assert d0.reason_codes == ("R-NORMAL",)
+    assert g._cusum == 0.0
+
+    # 2. Extreme positive frame (p=0.999) is clipped at cusum_clip=1.5 (> 0.5*2.2=1.1 -> R-DISTRESS-CANDIDATE, not latched)
+    d1 = g.decide(_obs(distress_prob=0.999), _ctx())
+    assert d1.reason_codes == ("R-DISTRESS-CANDIDATE",)
+    assert d1.latched_in_call is False
+    assert abs(g._cusum - 1.5) < 1e-6
+
+    # 3. Low-SNR non-acute frame (< 5.0 dB, p=0.20 < tau=0.60) MUST NOT bypass SNR abstention via prior _cusum
+    d_unc_mid = g.decide(_obs(snr_db=1.0, distress_prob=0.20), _ctx())
+    assert d_unc_mid.reason_codes == ("R-UNCERTAIN-AUDIO",)
+    assert g._cusum == 0.0
+
+    # 4. Low-SNR frame with low p_distress also resets _cusum back to 0.0
+    g.decide(_obs(distress_prob=0.999), _ctx())
+    d_unc = g.decide(_obs(snr_db=2.0, distress_prob=0.05), _ctx())
+    assert d_unc.reason_codes == ("R-UNCERTAIN-AUDIO",)
+    assert g._cusum == 0.0
+
+    # 5. Sustained moderate distress (p=0.35 < tau_distress=0.60) accumulates LLR and latches R-DISTRESS
+    # LLR(0.35) = log(0.35/0.65) - log(0.12/0.88) - 0.35 = -0.6190 - (-1.9924) - 0.35 = 1.0234 per step
+    d_m1 = g.decide(_obs(distress_prob=0.35), _ctx())
+    assert d_m1.reason_codes == ("R-NORMAL",)  # 1.0234 < 1.1 (0.5 * 2.2)
+    d_m2 = g.decide(_obs(distress_prob=0.35), _ctx())
+    assert d_m2.reason_codes == ("R-DISTRESS-CANDIDATE",)  # 2.0468 >= 1.1 and < 2.2
+    assert d_m2.latched_in_call is False
+    d_m3 = g.decide(_obs(distress_prob=0.35), _ctx())
+    assert d_m3.reason_codes == ("R-DISTRESS",)
+    assert d_m3.latched_in_call is True
+    assert d_m3.account_locked_sqlite is True
+
+    # 6. Issue 2 uncertainty -> distress promotion also honors CUSUM and resets _promo_cusum on low SNR
+    g_p = SafetyGate(cfg=cfg)
+    for _ in range(8):
+        g_p.decide(_obs(snr_db=2.0, distress_prob=0.05), _ctx())
+    assert g_p.latch_reason == "R-PERSISTENT-UNCERTAINTY"
+    assert g_p.decide(_obs(snr_db=15.0, distress_prob=0.35), _ctx()).reason_codes == ("R-PERSISTENT-UNCERTAINTY",)
+    assert g_p.decide(_obs(snr_db=15.0, distress_prob=0.35), _ctx()).reason_codes == ("R-PERSISTENT-UNCERTAINTY",)
+    assert g_p._promo_cusum > 2.0
+    # Low SNR resets _promo_cusum
+    assert g_p.decide(_obs(snr_db=2.0, distress_prob=0.35), _ctx()).reason_codes == ("R-PERSISTENT-UNCERTAINTY",)
+    assert g_p._promo_cusum == 0.0
+    # 3 clean frames at p=0.35 promote via CUSUM
+    assert g_p.decide(_obs(snr_db=15.0, distress_prob=0.35), _ctx()).reason_codes == ("R-PERSISTENT-UNCERTAINTY",)
+    assert g_p.decide(_obs(snr_db=15.0, distress_prob=0.35), _ctx()).reason_codes == ("R-PERSISTENT-UNCERTAINTY",)
+    d_promo = g_p.decide(_obs(snr_db=15.0, distress_prob=0.35), _ctx())
+    assert d_promo.reason_codes == ("R-DISTRESS", "R-PERSISTENT-UNCERTAINTY")
+    assert d_promo.lock_transition_triggered is True
+
+
+def test_gate_config_full_bounds_validation() -> None:
+    """Verify GateConfig enforces fail-closed bounds across every safety threshold and counter."""
+    # Exact valid extreme boundaries
+    ok_min = GateConfig(
+        k_hits=1,
+        n_window=1,
+        hi_streak_req=1,
+        quad_streak_req=1,
+        max_abstain_streak=1,
+        deescalation_max_windows=1,
+        silence_decay_windows=1,
+        tau_distress=1.0,
+        tau_hi=1.0,
+        quad_min_p_distress=0.0,
+        entropy_abstain_floor=0.0,
+        pause_clarify_thr=0.0,
+        min_voiced_ratio=1.0,
+        max_norm_entropy=1.0,
+        t_angry=1.0,
+        t_stressed=1.0,
+        t_resigned=1.0,
+        valence_hi_arousal_thr=-1.0,
+        arousal_hi_thr=1.0,
+        quiet_distress_valence_thr=-1.0,
+        min_snr_db=-20.0,
+        deescalation_arousal_drop=0.0,
+    )
+    assert ok_min.silence_decay_windows == 1
+    assert GateConfig(quad_min_p_distress=1.0, entropy_abstain_floor=1.0, pause_clarify_thr=1.0, deescalation_arousal_drop=2.0).tau_hi == 0.85
+
+    invalid_cases = [
+        dict(k_hits=0),
+        dict(k_hits=True),
+        dict(k_hits=1.5),
+        dict(n_window=0),
+        dict(k_hits=6, n_window=5),
+        dict(hi_streak_req=0),
+        dict(quad_streak_req=0),
+        dict(max_abstain_streak=0),
+        dict(deescalation_max_windows=0),
+        dict(silence_decay_windows=0),
+        dict(tau_distress=0.0),
+        dict(tau_distress=1.01),
+        dict(tau_distress=float("nan")),
+        dict(tau_hi=0.0),
+        dict(tau_hi=1.01),
+        dict(tau_distress=0.60, tau_hi=0.50),
+        dict(quad_min_p_distress=-0.01),
+        dict(quad_min_p_distress=1.01),
+        dict(entropy_abstain_floor=-0.01),
+        dict(pause_clarify_thr=1.01),
+        dict(min_voiced_ratio=0.0),
+        dict(min_voiced_ratio=1.01),
+        dict(max_norm_entropy=0.0),
+        dict(t_angry=0.0),
+        dict(t_stressed=0.0),
+        dict(t_resigned=0.0),
+        dict(valence_hi_arousal_thr=-1.01),
+        dict(arousal_hi_thr=1.01),
+        dict(quiet_distress_valence_thr=-1.01),
+        dict(min_snr_db=float("nan")),
+        dict(min_snr_db=float("inf")),
+        dict(deescalation_arousal_drop=-0.01),
+        dict(deescalation_arousal_drop=2.01),
+    ]
+    for bad in invalid_cases:
+        with pytest.raises(ValueError):
+            GateConfig(**bad)  # type: ignore[arg-type]
+
+
+def test_silence_streak_decay_and_wrapper_uncertainty_badge() -> None:
+    """Verify extended silence decays accumulated streaks and wrapper preserves uncertainty_badge."""
+    hi = _obs(snr_db=15.0, arousal=0.7, valence=-0.8, probs=(0.01, 0.02, 0.01, 0.01, 0.95), distress_prob=0.95)
+    sil = _obs(voiced_ratio=0.149)
+
+    # 1. Pre-latch: 2 silent windows (< silence_decay_windows=3) preserve streak & latch on next spike
+    g_keep = SafetyGate(cfg=GateConfig(silence_decay_windows=3))
+    g_keep.decide(hi, _ctx())
+    g_keep.decide(sil, _ctx())
+    g_keep.decide(sil, _ctx())
+    assert g_keep._hi_streak == 1
+    assert g_keep.decide(hi, _ctx()).reason_codes == ("R-DISTRESS",)
+
+    # 2. Pre-latch: 3 silent windows (== silence_decay_windows=3) decay _hist/_hi_streak/_quad_streak/_abstain_streak/_cusum/_deesc
+    g_decay = SafetyGate(cfg=GateConfig(silence_decay_windows=3, cusum_threshold=4.0))
+    d_pre = g_decay.decide(hi, _ctx())
+    assert d_pre.latched_in_call is False
+    assert g_decay._hi_streak == 1 and g_decay._quad_streak == 1 and len(g_decay._hist) == 1 and g_decay._cusum > 0.0
+    g_decay.decide(sil, _ctx())
+    g_decay.decide(sil, _ctx())
+    g_decay.decide(sil, _ctx())
+    assert g_decay._hi_streak == 0
+    assert g_decay._quad_streak == 0
+    assert len(g_decay._hist) == 0
+    assert g_decay._cusum == 0.0
+    assert g_decay._abstain_streak == 0
+    assert g_decay._deesc_windows == 0
+    assert g_decay._deesc_start_arousal is None
+    assert g_decay.decide(hi, _ctx()).reason_codes == ("R-DISTRESS-CANDIDATE",)
+
+    # Active voiced speech resets _silence_streak so interleaved silence does not prematurely decay
+    g_interleave = SafetyGate(cfg=GateConfig(silence_decay_windows=3))
+    g_interleave.decide(_obs(snr_db=2.0), _ctx())
+    g_interleave.decide(sil, _ctx())
+    g_interleave.decide(sil, _ctx())
+    assert g_interleave._silence_streak == 2
+    g_interleave.decide(_obs(snr_db=2.0), _ctx())
+    assert g_interleave._silence_streak == 0 and g_interleave._abstain_streak == 2
+    g_interleave.decide(sil, _ctx())
+    g_interleave.decide(sil, _ctx())
+    assert g_interleave._abstain_streak == 2
+
+    # 3. Post-latch R-PERSISTENT-UNCERTAINTY wrapper preserves uncertainty_badge & promo silence decay works
+    g_p = SafetyGate(cfg=GateConfig(silence_decay_windows=3, max_abstain_streak=2))
+    g_p.decide(_obs(snr_db=2.0), _ctx())
+    d_unc = g_p.decide(_obs(snr_db=2.0), _ctx())
+    assert d_unc.reason_codes == ("R-PERSISTENT-UNCERTAINTY",)
+
+    d_wrap_c = g_p.decide(_obs(), _ctx(consent=ConsentFlags(affect_analysis=False)))
+    assert d_wrap_c.reason_codes == ("R-CONSENT", "R-PERSISTENT-UNCERTAINTY")
+    assert d_wrap_c.uncertainty_badge is True
+    d_wrap_h = g_p.decide(_obs(), _ctx(ist_hour=22.0))
+    assert d_wrap_h.reason_codes == ("R-HOURS", "R-PERSISTENT-UNCERTAINTY")
+    assert d_wrap_h.uncertainty_badge is True
+
+    # Invalid voiced_ratio inside promotion doesn't advance silence decay
+    g_p.decide(hi, _ctx())
+    assert g_p._promo_hi_streak == 1
+    assert g_p.decide(_obs(voiced_ratio=-0.1), _ctx()).reason_codes == ("R-PERSISTENT-UNCERTAINTY",)
+    assert g_p._promo_hi_streak == 1
+    g_p.decide(sil, _ctx())
+    g_p.decide(sil, _ctx())
+    assert g_p._promo_hi_streak == 1
+    g_p.decide(sil, _ctx())
+    assert g_p._promo_hi_streak == 0 and g_p._promo_quad_streak == 0 and len(g_p._promo_hist) == 0 and g_p._promo_cusum == 0.0
+    assert g_p.decide(hi, _ctx()).reason_codes == ("R-PERSISTENT-UNCERTAINTY",)
+    assert g_p.decide(hi, _ctx()).reason_codes == ("R-DISTRESS", "R-PERSISTENT-UNCERTAINTY")

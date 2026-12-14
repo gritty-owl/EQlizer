@@ -1,8 +1,8 @@
-# EQlizer v3.3.2 — Voice-Only Affect Detection & Fail-Closed Distress Guardrail
+# EQlizer v7.0 — Voice-Only Affect Detection & Fail-Closed Distress Guardrail
 
 **Perfios × Techfest IIT Bombay 2026 · Theme 1 (Debt Collections) · Problem 1: Paralinguistic State Detection from Voice, Not Transcript**
 
-EQlizer is an offline, CPU-only, zero-paid-API acoustic perception and guardrail sidecar for narrowband (`8 kHz`) Indian debt-collection telephony calls (**`p50 = 35.2 ms / p95 = 37.9 ms`** full end-to-end on CPU vs. `500 ms` SLA, including `SafetyGate` v3.3 and real disk SQLite WAL `PRAGMA synchronous=FULL`; **`644` concurrent calls / 64-core server**). **Zero-ASR is implemented as DPDP data minimization (zero lexical/transcript capture or retention)**; because paralinguistic affect inference still carries DPDP consent, purpose-limitation, and erasure obligations, every decision flows through a deterministic, mutation-tested `SafetyGate` (**`119/119 = 100.0%` AST mutants killed**) and a pure parameterized policy resolver (`runtime/crm_policy.py`) enforcing granular EN/HI IVR consent, live RAM-flushing withdrawal, loan-type calling windows, soft bot suppression with 1-click agent-confirmed hard cool-off/review upgrades, and hash-checked idempotency persisted in SQLite WAL.
+EQlizer is an offline, CPU-only, zero-paid-API acoustic perception and guardrail sidecar for narrowband (`8 kHz`) Indian debt-collection telephony calls (**`p50 = 94.7 ms / p95 = 105.5 ms`** full end-to-end on CPU vs. `500 ms` SLA, including `SafetyGate` and real disk SQLite WAL `PRAGMA synchronous=FULL`; **`107` concurrent calls / 64-core server**). **Zero-ASR is implemented as DPDP data minimization (zero lexical/transcript capture or retention)**; every decision flows through a deterministic, mutation-tested `SafetyGate` (**`137/137 = 100.0%` AST mutants killed**) and a pure parameterized policy resolver (`runtime/crm_policy.py`) enforcing granular EN/HI IVR consent, live RAM-flushing withdrawal (including speaker baseline, normaliser & affect EMA reset), loan-type calling windows, soft bot suppression with 1-click agent-confirmed hard cool-off/review upgrades, and hash-checked idempotency persisted in SQLite WAL.
 
 ---
 
@@ -47,7 +47,7 @@ $env:PYTHONPATH = (Get-Location).Path
 .\.venv\Scripts\python.exe tests/mutate_gate.py
 ```
 
-**Expected output:** **`77 passed`** (including 10,000 adversarial post-latch fuzz sequences, Hypothesis post-latch and CRM DPD-band property tests, AST zero-ASR import check, raw-PCM-to-ONNX Tier-0 / Dual-Branch / HistGBDT `< 1e-4` parity, all 6 `--cached` trace replays, archive-safe SQLite migration, hash-checked idempotency, symmetric DPDP erasure retention, blind `--recheck-flagged` Pass-2 & ingestion audit, and Issue 1/2 safety boundaries) and **`SafetyGate AST Mutation Report: 119/119 killed (100.0%)`**.
+**Expected output (with `models/` synced):** **`91 passed`** (clean clone without gitignored `models/` skips model-dependent tests without crashing; includes 10,000 adversarial post-latch fuzz sequences, Hypothesis post-latch and CRM DPD-band property tests, AST zero-ASR import check, raw-PCM-to-ONNX Tier-0 / Dual-Branch / Stage-C Dual-Branch / HistGBDT / SSL `< 1e-4` parity, gated Empirical-Bayes causal speaker baseline + DPDP flush verification, all 6 `--cached` matched-text trace replays, archive-safe SQLite migration, hash-checked idempotency, lock-state conflict guards, symmetric DPDP erasure retention, `SobbingSafeVADTracker` downward recovery, fail-closed NaN PCM & openSMILE int16 clamp guards, RAM-piped AMR-NB, and Issue 1/2 guards) and **`SafetyGate AST Mutation Report: 137/137 killed (100.0%)`**.
 
 ### 4. Run the Live Dashboard Immediately
 ```powershell
@@ -64,40 +64,42 @@ $env:PYTHONPATH = (Get-Location).Path
 
 Per DPDP privacy and GitHub file-size rules, raw audio (`*.wav`), volunteer recordings (`local_audio/`), feature caches (`*.npz`), SQLite demo DB (`*.db`), and trained ONNX models (`models/*.onnx`) are **gitignored**.
 
-1. **Promoted Ensemble Models (`models/` — 6 files required for full Dual-Branch + HistGBDT parity):**
-   - `models/dual_branch_fp32.onnx` *(8 kHz Log-Mel DS-CNN/SE-ResNet-BiGRU + eGeMAPS fusion)*
-   - `models/egemaps_gbdt_5cls.onnx` *(5-class HistGBDT ONNX, temperature-scaled)*
-   - `models/egemaps_gbdt_bin.onnx` *(binary distress HistGBDT ONNX, Platt-calibrated)*
-   - `models/ensemble_config.json` *(`log_poe` blend weights `w_gbdt_cls=0.55, w_gbdt_bin=0.65`, Stage 1 val-calibrated `(entropy_abstain_floor=0.03, max_norm_entropy=0.90)`)*
-   - `models/priors_egemaps_8k.npz` *(speaker-equalized codec-matched training priors)*
-   - `models/tier0_egemaps_fp32.onnx` *(standalone Tier-0 eGeMAPS fallback model)*
+1. **Promoted `v7.0` Hybrid Ensemble Models (`models/` — gitignored; `models_v5_2_backup/` & `models_v6_0_backup/` preserved for rollback):**
+   - `models/ssl_pstn_6l_v7_fp32.onnx` *(Contiguous 6-layer `L0..L5` PSTN SSL warm-started from `v6.0` with Meta EARS contrastive pairs & PSTN codec hardening; `364.0 MB`, `7.63e-6` PyTorch↔ONNX parity)*
+   - `models/dual_branch_fp32.onnx` *(8 kHz `pcen_v2_8k` orthogonal CNN-BiGRU Dual-Branch NN — fail-fast DSP schema checked at load time)*
+   - `models/egemaps_gbdt_5cls.onnx` & `models/egemaps_gbdt_bin.onnx` *(HistGBDT ONNX heads; `w_gbdt_cls=0.35`, `w_gbdt_bin=0.0`)*
+   - `models/ensemble_config.json` *(calibrated `eqlizer-v7.0` weights `w_ssl_av=0.75, w_ssl_cls=0.55, w_ssl_bin=0.75`, `causal_baseline_rho=0.28`, `ema_alpha_distress=0.65`, `(floor=0.03, max_norm_entropy=0.94)`, Poisson duration-scaled `gate_operating_point`: `tau=0.55, tau_hi=0.95, k=5/7, cusum_threshold=0.0`)*
+   - `models/priors_egemaps_8k.npz` & `models/tier0_egemaps_fp32.onnx` *(priors & Tier-0 eGeMAPS fallback)*
 2. **Public / Academic Datasets (citations & licences — zero paid external APIs used):**
-   - **CREMA-D** (`data/raw/cremad/`, 7,442 clips, 91 EN speakers): Cao et al. (2014), *IEEE Trans. Affective Computing* — Licence: **ODC-By 1.0**.
-   - **RAVDESS** (`data/raw/ravdess/`, 1,440 speech clips, 24 EN speakers): Livingstone & Russo (2018), *PLOS ONE* — Licence: **CC BY-NC-SA 4.0**.
-   - **IITKGP-SEHSC** (`data/raw/iitkgp_sehsc/`, Hindi corpus): Koolagudi et al. (2011), IIT Kharagpur — **Academic Research Terms** (`4` train `2F+2M` / `2` val `1F+1M` / `4` unseen test `2F+2M`, opaque `IITKGP_01..10` tokens).
+   - **CREMA-D** (`data/raw/cremad/`, 7,442 clips, 91 EN speakers): Cao et al. (2014) — **ODC-By 1.0**.
+   - **RAVDESS** (`data/raw/ravdess/`, 1,440 speech clips, 24 EN speakers): Livingstone & Russo (2018) — **CC BY-NC-SA 4.0** *(non-commercial)*.
+   - **IITKGP-SEHSC** (`data/raw/iitkgp_sehsc/`, Hindi): Koolagudi et al. (2011) — **Academic Research Terms** *(opaque `IITKGP_01..10` tokens)*.
+   - **Stage C & v7.0 Corpora (`data/ingest_stage_c.py`, `data/ingest_ears_train.py`, `data/ingest_call_sim_v2.py`):** **SUBESCO** (**CC-BY-4.0**, `4,800` train / `1,200` `ext_test`), **URDU-Dataset** (**Research-Only**, `256` train / `44` `ext_test`), **MELD** (**GPL-3.0**, eval-only), **Meta EARS** (`philgzl/ears`, **CC-BY-NC-4.0**, `629` train `p001..p079` / `64` val `p080..p087` / `240` held-out eval `p088..p107`), **SIMSAMU** (`medkit/simsamu`, **MIT**, `61` native `8 kHz` dispatch calls), **audEERING wav2vec2** (**CC-BY-NC-SA-4.0**), and **openSMILE** (non-commercial binary license). Commercial rollout requires swapping non-commercial models/corpora/DSP per `DECISIONS.md #D-12 / #D-16`.
    - Rebuild splits & re-evaluate:
      ```powershell
      $env:PYTHONPATH = (Get-Location).Path
      .\.venv\Scripts\python.exe data/splits.py
      .\.venv\Scripts\python.exe eval/reproduce_all.py
+     .\.venv\Scripts\python.exe eval/call_sim_v2.py
      ```
 3. **Volunteer Indian Recordings (Team A only — NEVER push to Git):**
-   - Print/sign [data/consent_form.md](data/consent_form.md) and follow [data/scripts_en_hi.md](data/scripts_en_hi.md).
    - Save WAVs + `meta.csv` in `local_audio/` (`148` clips across `7` untouched zero-shot speakers `6M + 1F`, gitignored).
-   - Completed 3-rater blind Pass-1 + `--recheck-flagged` Pass-2 scale check (`python -m eval.annotate_cli --audio-dir local_audio --rater R1..R3 --ui`) and ingested via `python -m data.ingest_indian` → [`eval/indian_human_rater_report.json`](eval/indian_human_rater_report.json) (`α_A=0.8167`, `α_dis=0.8409`, `α_5cls=0.6931`, `α_V=0.6892` from raw `0.4777`; `8/8` contradiction unanimity; held-out `SPK_03..07` Arousal/Valence CCC `0.5093 / 0.2879`, all-148 distress AUROC `0.7554`).
+   - Blind 3-rater Pass-2 ingestion → [`eval/indian_human_rater_report.json`](eval/indian_human_rater_report.json): **all-148 binary distress AUROC `0.9493`, PR-AUC `0.8311`**, `contradiction_8 = 75.0%`; held-out `SPK_03..07` **AUROC `0.9557`, PR-AUC `0.8522`** (`66.67%` recall @ `2.33%` clip FAR), EN `0.9375` `G.711` AUROC (`local_audio`).
 
 ---
 
-## Reproducibility & Sample-Size Boundaries (`constraints.md` §8)
-- `make reproduce` evaluates frozen speaker-independent splits: `n_train = 20,538` views, `n_val = 1,580` (`1,220` EN + `360` HI), `n_test = 1,937` (`1,217` EN `CREMA-D + RAVDESS` across `18` unseen speakers + `720` HI `IITKGP-SEHSC` across `4` unseen speakers `2F+2M`).
-- Every Indian test split (`local_audio/` `7` speakers `6M+1F`, and `IITKGP-SEHSC` test `4` speakers `2M+2F`) carries **`low_speaker_sample_warning: true`** because unseen Hindi speaker count per subgroup is `n = 2` (or `n = 1` female in `local_audio/`). All subgroup fairness gaps are reported with speaker-cluster bootstrap CIs (`eval/fairness_results.json`, `eval/indian_eval_results.json`).
-- **Statistical parity note:** Across `18` EN test speakers (`eval/stage1_calibration_results.json`), `Log-PoE` (`0.4822` UAR) and `eGeMAPS+LogReg` (`0.4941` / `0.4764` traj) are **statistically tied** (`p = 0.953`), while `GBDT` (`0.4954`) significantly outperforms standalone `Dual-Branch NN` (`0.4330`, `Δ = +0.0595, p = 0.011`).
+## Reproducibility & `v7.0` Benchmark Summary (`constraints.md` §8)
+- `make reproduce` + `eval/call_sim_v2.py` verify locked `eqlizer-v7.0` (`tau=0.55, k=5/7, causal_baseline_rho=0.28, ema_alpha_distress=0.65`) across unseen speakers and 50–106 s telephony calls:
+  - **50–60 s Unseen `Meta EARS` (`20` spk `p088..p107`, `200` calls):** Window AUROC **`0.7714`** (+`13.98 pp` vs `v6.0`), Window PR-AUC **`0.6700`** (+`18.40 pp`), Deployed Recall **`52.0%`** @ **`3.0%` full / `4.0%` exposure FAR** & **`0.0%` anger FAR** (vs `v6.0` `37.0% @ 11.0% / 7.5%` FAR & `20.0%` anger FAR).
+  - **`SIMSAMU` (`61` native `8 kHz` calls, `76–106 s`):** **`0.0%`** calm/angry `R-DISTRESS` false alarms, `Frightened vs Calm` `auroc_mean_p = 0.7063` / `auroc_p90_p = 0.7143`.
+  - **EN Held-Out (`n=1,217`, `18` spk):** Arousal CCC **`0.7348`**, Valence CCC **`0.6832`**, 5-class UAR **`0.5483`** (`LogReg 0.4928`), Binary PR-AUC **`0.5459`**, AUROC **`0.8766`**.
+  - **Hindi `IITKGP-SEHSC` (`n=720`, `4` spk `low_speaker_sample_warning: true`):** G.711 AUROC **`0.9273`** (`0.9351` `indian_eval`), **PR-AUC `0.7901`** (`+7.70 pp` vs `v6.0`), `AMR-NB 4.75k` `neutral -> distressed = 14.17%` (`-6.66 pp` vs `v6.0` `20.83%`).
+  - **`call_sim` & BFSI Copilot ROI (`n=30 / n=100`):** `n=30` **`30.00%` recall @ `0.00%` FAR** (`+₹87,840/10k` routing ROI invariant through `₹500` auto-freeze slippage + `₹35,000` Phase 1 QA); `n=100` **`38.0%` recall @ `2.0%` full & exposure FAR**.
 
 ## Key Project Files
-- [DECISIONS.md](DECISIONS.md) — Taxonomy (`#D-01`), ML floors (`#D-02`), lock policy (`#D-03`), Day-1/2 kill-gates (`#D-04`–`#D-06`), Stage 1 calibration (`#D-08`), Stage 2 CRM hardening (`#D-09`), eval sync (`#D-10`), & 3-rater Indian audit (`#D-11`)
+- [DECISIONS.md](DECISIONS.md) — Taxonomy through `v7.0` (`#D-01`–`#D-16`)
 - [DEMO_RUNBOOK.md](DEMO_RUNBOOK.md) — 20-minute `constraints.md` §9 presentation & live-demo choreography
 - [report/EQlizer_Report.md](report/EQlizer_Report.md), [report/EQlizer_Report.pdf](report/EQlizer_Report.pdf), [report/results_summary_table.md](report/results_summary_table.md) — ≤ 6-page Technical Report, PDF, & 7-metric summary table
-- `runtime/crm_policy.py` — Pure parameterized NBFC collection-risk CRM policy resolver (`POLICY_VERSION`, `CrmPolicyConfig`, `resolve_crm_spec`)
-- `runtime/policy_engine.py` — Lean deterministic `SafetyGate` v3.3 kernel (`Issue 1` entropy floor, `Issue 2` one-time uncertainty→distress promotion, zero `reset()`/`unlatch()` methods)
-- `runtime/audit_store.py` & `runtime/dispatcher.py` — SQLite WAL (`synchronous=FULL`, `BEGIN IMMEDIATE`), archive-safe unique indexes, one-shot `SOFT_BOT_SUPPRESSION` → confirmed upgrade, SHA-256 intent hash idempotency, symmetric per-call compliance retention
-- `eval/stage1_calibration.py` — Paired speaker bootstrap, val-only blend audit, and degraded `val` true-distress lower-tail `entropy_abstain_floor` calibration
+- `runtime/crm_policy.py` & `runtime/policy_engine.py` — Pure NBFC policy resolver + deterministic `SafetyGate` (`137/137` mutants killed)
+- `runtime/audit_store.py`, `runtime/dispatcher.py`, `runtime/stream_engine.py` — SQLite WAL (`synchronous=FULL`), `StagedCrmSpec` binding, Gated EB Causal Baseline + DPDP RAM flush
+- `runtime/loader.py` & `runtime/model_onnx.py` — Canonical artifact loader & Zero-ASR ONNX ensemble runtime (`6L-v7 SSL + Base DB + HistGBDT`)

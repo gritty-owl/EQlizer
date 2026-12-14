@@ -26,13 +26,20 @@ def test_babble_and_packet_loss_preserve_shape_and_finiteness() -> None:
     assert plc.shape == x.shape and np.all(np.isfinite(plc))
 
 
-def test_amrnb_codec_when_ffmpeg_installed() -> None:
+def test_amrnb_codec_when_ffmpeg_installed(monkeypatch) -> None:
     if not has_amrnb_encoder():
         return
+    import tempfile as _tf
+
+    def _forbid_tmpdir(*args, **kwargs):
+        raise AssertionError("apply_amrnb_codec_8k must operate purely in RAM without TemporaryDirectory")
+
+    monkeypatch.setattr(_tf, "TemporaryDirectory", _forbid_tmpdir)
     t = np.linspace(0, 1.5, 12_000, dtype=np.float32)
     x = (0.25 * np.sin(2 * np.pi * 400.0 * t)).astype(np.float32)
     y = apply_amrnb_codec_8k(x, bitrate="4.75k")
     assert y.shape == x.shape
+    assert np.all(np.isfinite(y)) and float(np.max(np.abs(y))) <= 0.9999
     assert np.all(np.isfinite(y))
     assert float(np.std(y)) > 0.01
 
@@ -165,3 +172,145 @@ def test_batch_qa_cli_runs_and_formats_markdown(tmp_path: Path) -> None:
     assert by_mixed["call_01.wav"]["reason"] != "R-CONSENT"
     assert by_mixed["call_02.wav"]["final_action"] == "NO_INFERENCE_HUMAN_QUEUE"
     assert by_mixed["call_02.wav"]["reason"] == "R-CONSENT"
+
+    # P0-5 Guard: dual_branch_fp32.onnx present WITHOUT ensemble_config.json MUST fail fast when allow_stub=False
+    broken_models = tmp_path / "broken_models"
+    broken_models.mkdir()
+    (broken_models / "dual_branch_fp32.onnx").write_bytes(b"not-a-valid-onnx")
+    import pytest
+
+    with pytest.raises(FileNotFoundError):
+        run_batch_qa(
+            tmp_path,
+            mode="ivr_consented_borrower",
+            models_dir=broken_models,
+            limit=1,
+            allow_stub=False,
+            allow_demo_unmanifested=True,
+        )
+
+
+def test_batch_qa_real_v70_consented_and_agent_conduct(tmp_path: Path) -> None:
+    """Verify Batch QA CLI end-to-end against real v7.0 ONNX ensemble for both consented & conduct modes."""
+    import shutil
+    import pytest
+
+    root = Path(__file__).resolve().parents[1]
+    calm_wav = root / "demo" / "wavs" / "calm_ptp_g711_alaw.wav"
+    dis_wav = root / "demo" / "wavs" / "distressed_ptp_g711_alaw.wav"
+    if not (root / "models" / "ssl_pstn_6l_v7_fp32.onnx").exists() or not calm_wav.exists() or not dis_wav.exists():
+        pytest.skip("Real v7.0 ONNX ensemble or demo/wavs not present")
+
+    b_dir = tmp_path / "borrower_wavs"
+    b_dir.mkdir()
+    shutil.copy(calm_wav, b_dir / "calm_ptp_g711_alaw.wav")
+    shutil.copy(dis_wav, b_dir / "distressed_ptp_g711_alaw.wav")
+    manifest_p = tmp_path / "consent_v70.csv"
+    manifest_p.write_text(
+        "file,borrower_token,affect_analysis,dpd_bucket,loan_type,hardship_eligible,notice_version_id\n"
+        "calm_ptp_g711_alaw.wav,B_CALM,true,45,general_recovery,true,IVR-EN-HI-v1.0\n"
+        "distressed_ptp_g711_alaw.wav,B_DIS,true,89,general_recovery,true,IVR-EN-HI-v1.0\n",
+        encoding="utf-8",
+    )
+
+    rows, speedup = run_batch_qa(
+        b_dir,
+        mode="ivr_consented_borrower",
+        models_dir=root / "models",
+        limit=4,
+        consent_manifest=manifest_p,
+    )
+    assert speedup > 0.5
+    by_f = {r["file"]: r for r in rows}
+    assert by_f["calm_ptp_g711_alaw.wav"]["cross_call_lock"] is False
+    assert by_f["calm_ptp_g711_alaw.wav"]["crm_stage_code"] == "NONE"
+    assert by_f["calm_ptp_g711_alaw.wav"]["model_version"] == "eqlizer-v7.0"
+    assert by_f["distressed_ptp_g711_alaw.wav"]["cross_call_lock"] is True
+    assert by_f["distressed_ptp_g711_alaw.wav"]["crm_stage_code"] == "STAGE_SAME_DAY_HARDSHIP_SPECIALIST_REVIEW"
+    assert by_f["distressed_ptp_g711_alaw.wav"]["model_version"] == "eqlizer-v7.0"
+    md = format_markdown_table(rows, speedup)
+    assert "CRM Stage" in md
+    assert "STAGE_SAME_DAY_HARDSHIP_SPECIALIST_REVIEW" in md
+
+    stereo_dir = tmp_path / "stereo_v70"
+    stereo_dir.mkdir()
+    t = np.linspace(0, 3.0, 3 * SR_8K, dtype=np.float32)
+    stereo_x = np.stack([0.08 * np.sin(2 * np.pi * 400.0 * t), 0.05 * np.sin(2 * np.pi * 420.0 * t)], axis=1)
+    sf.write(stereo_dir / "agent_ok.wav", stereo_x, SR_8K)
+    a_rows, _ = run_batch_qa(stereo_dir, mode="agent_conduct_only", models_dir=root / "models", limit=2)
+    assert len(a_rows) == 1
+    assert a_rows[0]["reason"].startswith("R-AGENT-")
+    assert a_rows[0]["cross_call_lock"] is False
+    assert a_rows[0]["crm_stage_code"] == "NONE"
+    assert a_rows[0]["model_version"] == "eqlizer-v7.0"
+
+
+def test_p1_batch_qa_persistence_jsonl_manifest_validation_and_corrupt_agent(tmp_path: Path) -> None:
+    """Verify P1 Batch QA persistence (--db-path, --jsonl-out), per-row fail-closed manifest parsing, and R-AGENT-CORRUPT-AUDIO."""
+    import json
+    from runtime.audit_store import DPDPAuditStore
+    from runtime.batch_qa import _evaluate_agent_conduct_stream
+    from runtime.policy_engine import GateConfig
+
+    wav_dir = tmp_path / "batch_wavs"
+    wav_dir.mkdir()
+    t = np.linspace(0, 3.0, 3 * SR_8K, dtype=np.float32)
+    sf.write(wav_dir / "call_ok.wav", 0.15 * np.sin(2 * np.pi * 400.0 * t), SR_8K)
+    sf.write(wav_dir / "call_bad_row.wav", 0.15 * np.sin(2 * np.pi * 400.0 * t), SR_8K)
+
+    man_p = tmp_path / "manifest_p1.csv"
+    man_p.write_text(
+        "file,call_id,borrower_token,affect_analysis,dpd_bucket,ist_hour,loan_type,hardship_eligible,notice_version_id\n"
+        "call_ok.wav,CALL-CUSTOM-01,BOR-CUSTOM-01,true,45,22.0,general_recovery,true,IVR-v2\n"
+        "call_bad_row.wav,CALL-BAD-02,BOR-BAD-02,true,not_an_int,11.0,general_recovery,true,IVR-v2\n",
+        encoding="utf-8",
+    )
+
+    db_out = tmp_path / "batch_audit.db"
+    jsonl_p = tmp_path / "batch_results.jsonl"
+    empty_models = tmp_path / "empty_models"
+    empty_models.mkdir()
+
+    rows, _ = run_batch_qa(
+        wav_dir,
+        mode="ivr_consented_borrower",
+        models_dir=empty_models,
+        limit=5,
+        allow_stub=True,
+        consent_manifest=man_p,
+        db_path=db_out,
+        jsonl_out=jsonl_p,
+    )
+    by_f = {r["file"]: r for r in rows}
+    assert by_f["call_bad_row.wav"]["final_action"] == "NO_INFERENCE_HUMAN_QUEUE"
+    assert by_f["call_bad_row.wav"]["reason"] == "R-MANIFEST-INVALID"
+    assert "Invalid dpd_bucket" in by_f["call_bad_row.wav"]["manifest_error"]
+    assert by_f["call_ok.wav"]["call_id"] == "CALL-CUSTOM-01"
+    assert by_f["call_ok.wav"]["final_action"] == "BLOCK_OUTSIDE_CALLING_WINDOW"
+    assert by_f["call_ok.wav"]["reason"] == "R-HOURS"
+
+    assert db_out.exists() and jsonl_p.exists()
+    store = DPDPAuditStore(db_out)
+    logs = store.get_recent_logs(limit=20)
+    assert any(l["call_id"] == "CALL-CUSTOM-01" and l["action"] == "BLOCK_OUTSIDE_CALLING_WINDOW" for l in logs)
+    store.close()
+
+    jsonl_rows = [json.loads(line) for line in jsonl_p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(jsonl_rows) == 2
+    assert any(r["call_id"] == "CALL-BAD-02" and r["reason"] == "R-MANIFEST-INVALID" for r in jsonl_rows)
+
+    # Agent-conduct NaN PCM fails closed with R-AGENT-CORRUPT-AUDIO instead of silently continuing
+    nan_pcm = np.full(2 * SR_8K, float("nan"), dtype=np.float32)
+    res_cor = _evaluate_agent_conduct_stream(
+        pcm=nan_pcm,
+        wav_name="corrupt_agent.wav",
+        n_sec=2,
+        predictor=None,
+        eg_ext=None,
+        priors=None,
+        gate_cfg=GateConfig(),
+    )
+    assert res_cor["reason"] == "R-AGENT-CORRUPT-AUDIO"
+    assert res_cor["final_action"] == "AGENT_AUDIO_CORRUPT_QA"
+    assert res_cor["queue_tier"] == "TIER2_TECH_FALLBACK"
+    assert res_cor["cross_call_lock"] is False

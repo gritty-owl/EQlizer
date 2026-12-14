@@ -32,6 +32,7 @@ from runtime.audio_dsp import (
     g711_alaw_codec,
     select_active_2_5s_window,
 )
+from runtime.loader import load_runtime_gate_config, load_runtime_stack
 from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
@@ -302,15 +303,21 @@ def ingest_and_evaluate_indian(
             "n_ties": ties_s,
         }
 
-    priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
-    priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
     dual_path = models_dir / "dual_branch_fp32.onnx"
-    pred = (
-        OnnxDualBranchPredictor(dual_path, n_threads=2)
-        if dual_path.exists()
-        else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
-    )
-    ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
+    if dual_path.exists() and (models_dir / "ensemble_config.json").exists():
+        stack = load_runtime_stack(models_dir, n_threads=2)
+        priors = stack.priors
+        pred = stack.predictor
+        ext = stack.egemaps_extractor
+    else:
+        priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
+        priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
+        pred = (
+            OnnxDualBranchPredictor(dual_path, n_threads=2)
+            if dual_path.exists()
+            else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
+        )
+        ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
 
     rows_out: list[dict] = []
     n_3of3 = 0
@@ -481,14 +488,13 @@ def ingest_and_evaluate_indian(
     return report
 
 
-def _default_deployed_tau(root: Path) -> float:
-    swp = root / "eval" / "operating_point_sweep.json"
-    if swp.exists():
-        d = json.loads(swp.read_text(encoding="utf-8"))
-        sel = d.get("selected_val_operating_point", {})
-        if "tau" in sel:
-            return float(sel["tau"])
-    return 0.325
+def _default_deployed_tau(root: Path, models_dir: Path | None = None) -> float:
+    return float(
+        load_runtime_gate_config(
+            models_dir or (root / "models"),
+            fallback_sweep_json=root / "eval" / "operating_point_sweep.json",
+        ).tau_distress
+    )
 
 
 if __name__ == "__main__":

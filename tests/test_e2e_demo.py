@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 
 from data.ingest_indian import ingest_and_evaluate_indian
@@ -260,3 +261,128 @@ def test_ingest_indian_pass1_audit_and_binary_metrics(tmp_path: Path) -> None:
     assert "wav_path" not in csv_txt
     assert "pred_distress_bin" in csv_txt
     shutil.rmtree(audio_dir)
+
+
+def test_cached_demo_matched_text_pair_and_pdf_clean_links() -> None:
+    import re
+    from report.export_report_pdf import markdown_to_html
+
+    root = Path(__file__).resolve().parents[1]
+    data = json.loads((root / "demo" / "cached_traces.json").read_text(encoding="utf-8"))
+    calm = data["calm_ptp_clean_8k"]
+    dis = data["distressed_ptp_clean_8k"]
+    assert calm["corpus"] == dis["corpus"]
+    assert calm["sentence_id"] == dis["sentence_id"]
+    assert calm["matched_text_sentence"] == dis["matched_text_sentence"]
+    assert calm["clip_id"] != dis["clip_id"]
+
+    md_path = root / "report" / "EQlizer_Report.md"
+    html_out = markdown_to_html(md_path.read_text(encoding="utf-8"), md_path.parent)
+    assert re.findall(r"\[[^\]]+\]\([^\)]+\)", html_out) == []
+
+
+def test_demo_app_cached_v70_crm_confirmation_smoke(tmp_path: Path, monkeypatch) -> None:
+    """Headless Streamlit AppTest smoke test for v7.0 UI branding and 1-click CRM staging persistence."""
+    import sys
+    from streamlit.testing.v1 import AppTest
+    from runtime.audit_store import DPDPAuditStore
+
+    root = Path(__file__).resolve().parents[1]
+    app_path = root / "demo" / "app.py"
+    db_path = tmp_path / "apptest.db"
+    monkeypatch.setenv("EQLIZER_DEMO_DB", str(db_path))
+    monkeypatch.setattr(sys, "argv", [str(app_path), "--cached"])
+
+    at = AppTest.from_file(str(app_path), default_timeout=30)
+    at.run()
+    assert not at.exception
+    assert "v7.0" in at.title[0].value
+
+    sb_trace = next(s for s in at.selectbox if s.label == "Cached Pre-Computed Trace")
+    sb_trace.select("distressed_ptp_g711_alaw").run()
+    assert not at.exception
+
+    btn_stream = next(b for b in at.button if b.label == "Stream Call (1 Hz)")
+    btn_stream.click().run()
+    assert not at.exception
+    assert any("R-DISTRESS" in e.value for e in at.error)
+
+    btn_confirm = next(b for b in at.button if b.label == "Confirm Staged CRM Action")
+    assert btn_confirm.disabled is False
+    btn_confirm.click().run()
+    assert not at.exception
+    assert any("CONFIRMED_LOCAL" in s.value for s in at.success)
+
+    store = DPDPAuditStore(db_path)
+    evts = store.get_confirmed_crm_events(limit=10)
+    assert len(evts) == 1
+    assert evts[0]["crm_stage_code"] == "STAGE_COOLING_OFF_AND_HARDSHIP_TICKET"
+    assert evts[0]["delivery_state"] == "CONFIRMED_LOCAL"
+    logs = store.get_recent_logs(limit=10)
+    assert any(r["model_version"] == "eqlizer-v7.0-cached" for r in logs)
+    lock_rec = store.get_active_lock("SPK_01")
+    assert lock_rec is not None and lock_rec["lock_mode"] == "CONFIRMED_HARD_COOLOFF"
+    store.close()
+
+
+def test_demo_app_p1_features_reflected_on_streamlit(tmp_path: Path, monkeypatch) -> None:
+    """Verify P0/P1 features (CONFIRMED_PRIORITY_CALLBACK, outbox relay, Schema v3 legal holds/DPDP erase, policy hash) in Streamlit UI."""
+    import sys
+    from streamlit.testing.v1 import AppTest
+    from runtime.audit_store import DPDPAuditStore
+    from runtime.crm_policy import POLICY_VERSION, CrmPolicyConfig
+
+    root = Path(__file__).resolve().parents[1]
+    app_path = root / "demo" / "app.py"
+    db_path = tmp_path / "apptest_p1.db"
+    monkeypatch.setenv("EQLIZER_DEMO_DB", str(db_path))
+    monkeypatch.setattr(sys, "argv", [str(app_path), "--cached"])
+
+    at = AppTest.from_file(str(app_path), default_timeout=30)
+    at.run()
+    assert not at.exception
+    cap0 = at.caption[0].value
+    assert "silence_decay=" in cap0 and f"Policy: `{POLICY_VERSION}`" in cap0 and "License: `research_nc`" in cap0
+
+    # Select DPD=85 -> Band 2 CONFIRMED_PRIORITY_CALLBACK & distressed trace
+    next(s for s in at.selectbox if "Exact DPD Days" in s.label).select(85).run()
+    next(s for s in at.selectbox if s.label == "Cached Pre-Computed Trace").select("distressed_ptp_g711_alaw").run()
+    next(b for b in at.button if b.label == "Stream Call (1 Hz)").click().run()
+    assert not at.exception
+    md_all = "\n".join(m.value for m in at.markdown)
+    assert "STAGE_PRIORITY_HARDSHIP_CALLBACK" in md_all
+    assert "CONFIRMED_PRIORITY_CALLBACK" in md_all
+
+    next(b for b in at.button if b.label == "Confirm Staged CRM Action").click().run()
+    assert not at.exception
+    store = DPDPAuditStore(db_path)
+    lock_rec = store.get_active_lock("SPK_01")
+    assert lock_rec is not None and lock_rec["lock_mode"] == "CONFIRMED_PRIORITY_CALLBACK"
+    assert len(store.get_active_legal_holds()) == 1
+
+    # Dispatch pending outbox via Tab 2 button -> DELIVERED
+    next(b for b in at.button if b.label == "Dispatch Pending Outbox (Dry-Run Relay)").click().run()
+    assert not at.exception
+    assert any("delivered=1" in s.value for s in at.success)
+    evts = store.get_confirmed_crm_events(limit=10)
+    assert len(evts) == 1 and evts[0]["delivery_state"] == "DELIVERED"
+    assert evts[0]["external_crm_ref"] == f"CRM-DEMO-{evts[0]['id']}"
+
+    # DPO Release Legal Hold + Supervisor Resolve Lock + Run DPDP /erase on Selected Call
+    next(b for b in at.button if b.label == "DPO: Release Legal Hold").click().run()
+    assert not at.exception
+    assert store.get_active_legal_holds() == []
+    next(b for b in at.button if b.label == "Supervisor Resolve Lock").click().run()
+    assert not at.exception
+    next(b for b in at.button if b.label == "Run DPDP /erase on Selected Call").click().run()
+    assert not at.exception
+    assert any("retained_legal_hold=0" in i.value for i in at.info)
+    assert store.get_recent_logs(limit=10) == []
+    store.close()
+
+    # Custom policy overrides update POLICY_VERSION+<hash> live in header
+    next(n for n in at.number_input if n.label == "NPA Cliff DPD").set_value(75).run()
+    next(n for n in at.number_input if n.label == "Cool-Off Days").set_value(5).run()
+    assert not at.exception
+    exp_tag = CrmPolicyConfig(npa_cliff=75, npa_threshold=90, cooloff_days=5).policy_version_tag()
+    assert f"Policy: `{exp_tag}`" in at.caption[0].value

@@ -26,6 +26,7 @@ from runtime.audio_dsp import (
     sanitize_headroom_8k,
 )
 from runtime.audit_store import DPDPAuditStore
+from runtime.loader import load_runtime_gate_config, load_runtime_stack
 from runtime.model_onnx import OnnxDualBranchPredictor, OnnxTier0Predictor
 from runtime.normaliser import NormaliserPriors
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
@@ -89,6 +90,11 @@ def simulate_calls_and_eval(
     k_hits: int = 3,
     n_window: int = 5,
     quad_min_p_distress: float | None = None,
+    cusum_threshold: float = 0.0,
+    cusum_drift: float = 0.35,
+    cusum_prior: float = 0.12,
+    max_norm_entropy: float = 0.90,
+    entropy_abstain_floor: float = 0.03,
 ) -> dict:
     with manifest_csv.open("r", encoding="utf-8") as f:
         rows = [r for r in csv.DictReader(f) if r["split"] == split]
@@ -101,15 +107,21 @@ def simulate_calls_and_eval(
         by_spk[r["speaker_id"]]["distress" if flag else "non_distress"].append(r)
 
     speakers = sorted(s for s, d in by_spk.items() if d["non_distress"] and d["distress"])
-    priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
-    priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
     dual_path = models_dir / "dual_branch_fp32.onnx"
-    pred = (
-        OnnxDualBranchPredictor(dual_path, n_threads=2)
-        if dual_path.exists()
-        else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
-    )
-    ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
+    if dual_path.exists() and (models_dir / "ensemble_config.json").exists():
+        stack = load_runtime_stack(models_dir, n_threads=2)
+        pred = stack.predictor
+        ext = stack.egemaps_extractor
+        priors = stack.priors
+    else:
+        priors_d = np.load(models_dir / "priors_egemaps_8k.npz")
+        priors = NormaliserPriors(mu_pop=priors_d["mu_pop"], sigma_pop=priors_d["sigma_pop"])
+        pred = (
+            OnnxDualBranchPredictor(dual_path, n_threads=2)
+            if dual_path.exists()
+            else OnnxTier0Predictor(models_dir / "tier0_egemaps_fp32.onnx", n_threads=2)
+        )
+        ext = OpenSmileEGemapsExtractor(sample_rate=SR_8K)
     rng = np.random.default_rng(2026)
 
     tp_calls, fp_calls, premature_fp_calls, non_distress_lock_calls = 0, 0, 0, 0
@@ -155,6 +167,11 @@ def simulate_calls_and_eval(
                 k_hits=k_hits,
                 n_window=n_window,
                 quad_min_p_distress=q_min,
+                entropy_abstain_floor=entropy_abstain_floor,
+                max_norm_entropy=max_norm_entropy,
+                cusum_threshold=cusum_threshold,
+                cusum_drift=cusum_drift,
+                cusum_prior=cusum_prior,
             )
             sess = StreamingSession(
                 ctx=ctx, audit_store=store, predictor=pred, egemaps_extractor=ext, normaliser_priors=priors, gate_cfg=cfg, apply_dsp=False
@@ -169,14 +186,17 @@ def simulate_calls_and_eval(
                     total_voiced_windows += 1
                     if "R-UNCERTAIN-AUDIO" in out.decision.reason_codes:
                         abstain_windows += 1
-                # Track ALL in-call latches (both R-DISTRESS account locks and call-scoped latches!)
-                if out.decision.latched_in_call and latched_distress_at is None and latched_other_at is None:
+                # Track ALL in-call latches (allowing narrow Issue 2 uncertainty -> distress promotion)
+                if out.decision.latched_in_call:
                     if "R-DISTRESS" in out.decision.reason_codes:
-                        latched_distress_at = out.observation.t_sec
-                    else:
+                        if latched_distress_at is None:
+                            latched_distress_at = out.observation.t_sec
+                            latched_other_at = None
+                    elif latched_distress_at is None and latched_other_at is None:
                         latched_other_at = out.observation.t_sec
 
             store.close()
+            sess.close()
             if latched_other_at is not None:
                 non_distress_lock_calls += 1
                 if call_type == "non_distress":
@@ -206,6 +226,11 @@ def simulate_calls_and_eval(
         "k_hits": k_hits,
         "n_window": n_window,
         "quad_min_p_distress": quad_min_p_distress if quad_min_p_distress is not None else max(tau_distress, 0.30),
+        "cusum_threshold": round(cusum_threshold, 4),
+        "cusum_drift": round(cusum_drift, 4),
+        "cusum_prior": round(cusum_prior, 4),
+        "max_norm_entropy": round(max_norm_entropy, 4),
+        "entropy_abstain_floor": round(entropy_abstain_floor, 4),
         "n_distress_calls": n_calls_per_class,
         "n_non_distress_calls": n_calls_per_class,
         "call_level_distress_recall": round(recall, 4),
@@ -229,8 +254,20 @@ def simulate_calls_and_eval(
 
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
+    sweep_path = root / "eval" / "operating_point_sweep.json"
+    gcfg = load_runtime_gate_config(root / "models", fallback_sweep_json=sweep_path)
     simulate_calls_and_eval(
         root / "data" / "processed" / "manifest_frozen.csv",
         root / "models",
         root / "eval" / "call_sim_results.json",
+        tau_distress=gcfg.tau_distress,
+        tau_hi=gcfg.tau_hi,
+        k_hits=gcfg.k_hits,
+        n_window=gcfg.n_window,
+        quad_min_p_distress=gcfg.quad_min_p_distress,
+        cusum_threshold=gcfg.cusum_threshold,
+        cusum_drift=gcfg.cusum_drift,
+        cusum_prior=gcfg.cusum_prior,
+        max_norm_entropy=gcfg.max_norm_entropy,
+        entropy_abstain_floor=gcfg.entropy_abstain_floor,
     )

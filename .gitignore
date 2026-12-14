@@ -18,6 +18,7 @@ data/raw/
 
 # Allow small pre-encoded synthetic/consented demo clips only if explicitly staged
 !demo/wavs/README.md
+!demo/wavs/*.wav
 
 # Large model checkpoints & feature caches
 *.onnx
@@ -27,5 +28,13 @@ data/raw/
 !data/processed/README.md
 archive.zip
 models/
+models_v4_1_backup/
+models_v5_2_backup/
+models_v6_0_backup/
+data/raw_stage_c/
+*.npy
 data/processed/manifest_frozen.csv
+data/processed/manifest_stage_c*.csv
+data/processed/manifest_ears_*.csv
+data/processed/manifest_simsamu.csv
 .skills/

@@ -46,6 +46,22 @@ def _format_inline(text: str) -> str:
 
 
 def _format_plain(text: str) -> str:
+    tokens: list[str] = []
+    pos = 0
+    for m in re.finditer(r"\[([^\]]+)\]\(([^)]+)\)", text):
+        tokens.append(_format_plain_text(text[pos : m.start()]))
+        label_html = _format_plain_text(m.group(1))
+        url = m.group(2).strip()
+        if url.startswith(("http://", "https://")):
+            tokens.append(f'<a href="{html.escape(url, quote=True)}">{label_html}</a>')
+        else:
+            tokens.append(f"<code>{label_html}</code>")
+        pos = m.end()
+    tokens.append(_format_plain_text(text[pos:]))
+    return "".join(tokens)
+
+
+def _format_plain_text(text: str) -> str:
     escaped = html.escape(text, quote=False)
     escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
     escaped = re.sub(r"\*(.+?)\*", r"<em>\1</em>", escaped)
