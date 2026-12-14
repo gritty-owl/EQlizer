@@ -42,13 +42,57 @@ _piper_voice_obj: Any = None
 _piper_voice_checked: bool = False
 _piper_model_name: str | None = None
 
-# Strictly forbidden words in any agent reply once R-DISTRESS is latched.
-_FORBIDDEN_DISTRESS_RE = re.compile(
+# Strictly forbidden words in any agent reply once R-DISTRESS is latched (EN + HI/Hinglish).
+_FORBIDDEN_DISTRESS_EN_RE = re.compile(
     r"\b(emi|emis|payment|payments|pay|paying|paid|due|overdue|ptp|"
-    r"promise[\s-]to[\s-]pay|amount|rupees|rs\.?|inr|collection|collections|"
-    r"settle|settlement|immediately|urgent|urgency|deadline|penalty|bounce|default)\b",
+    r"promise[\s-]to[\s-]pay|loan|installment|installments|amount|rupees|rs\.?|inr|"
+    r"collection|collections|collect|settle|settlement|immediately|urgent|urgency|"
+    r"deadline|penalty|bounce|default|kist|kisht|bhugtan|bakaya|paise|paisa|udhar|udhaar|chukana|rakam)\b",
     re.IGNORECASE,
 )
+_FORBIDDEN_DISTRESS_HI_RE = re.compile(
+    r"(?:^|[\s,.;:!?।\"'()-])"
+    r"(ईएमआई|किस्त|किश्त|भुगतान|बकाया|पैसा|पैसे|पेमेंट|लोन|रकम|चुका|चुकाना|कलेक्शन|ब्याज|जुर्माना)"
+    r"(?=$|[\s,.;:!?।\"'()-])"
+)
+
+
+class _BilingualForbiddenPattern:
+    """Combined EN + HI/Devanagari distress guardrail matcher."""
+
+    def search(self, text: str) -> re.Match[str] | None:
+        return _FORBIDDEN_DISTRESS_EN_RE.search(text) or _FORBIDDEN_DISTRESS_HI_RE.search(text)
+
+
+_FORBIDDEN_DISTRESS_RE = _BilingualForbiddenPattern()
+
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_HINGLISH_RE = re.compile(
+    r"\b(nahi|nahin|kya|mera|meri|mere|paise|paisa|bhai|kar|karo|karna|"
+    r"haan|han|bahut|samajh|madad|kist|kisht|pareshan|mushkil|dikkat|"
+    r"thoda|abhi|kal|aaj|ruko|bolo|suno|kuch|kyu|kyun|kaise|mujhe|humko)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_transcript_language(
+    transcript: str,
+    whisper_lang: str | None = None,
+    fallback_lang: str = "en",
+) -> str:
+    """Return 'hi' for Hindi/Hinglish or 'en' for English."""
+    text = (transcript or "").strip()
+    if _DEVANAGARI_RE.search(text):
+        return "hi"
+    if whisper_lang:
+        wl = whisper_lang.strip().lower()
+        if wl in ("hindi", "hi", "urdu", "ur"):
+            return "hi"
+    if text and _HINGLISH_RE.search(text):
+        return "hi"
+    if not text and fallback_lang in ("hi", "en"):
+        return fallback_lang
+    return "en"
 
 _EMOTION_STYLE_MAP: dict[str, str] = {
     "calm_cooperative": (
@@ -152,14 +196,53 @@ def _deterministic_reply(
     gate_state: dict[str, Any],
     compliance_ctx: dict[str, Any],
     history: list[dict[str, str]],
+    lang: str = "en",
 ) -> str:
-    """Zero-fail <2 ms emotion-adaptive deterministic BFSI response generator."""
+    """Zero-fail <2 ms emotion-adaptive deterministic BFSI response generator (EN + HI)."""
     dpd = int(compliance_ctx.get("dpd_bucket", 45))
     eligible = bool(compliance_ctx.get("restructuring_eligible", True))
     loan_type = str(compliance_ctx.get("loan_type", "general_recovery"))
     turn_idx = sum(1 for m in history if m.get("role") == "assistant")
     rule_id = str(gate_state.get("rule_id", "R-NORMAL"))
     emotion = str(gate_state.get("top_class", "calm_cooperative"))
+
+    if lang == "hi":
+        if _is_consent_blocked(gate_state):
+            return (
+                "जी समझ गया। डीपीडीपी नियमों के तहत मैंने तुरंत विश्लेषण रोक दिया है "
+                "और आपको हमारे मानव प्रतिनिधि से जोड़ रहा हूँ।"
+            )
+        if _is_hours_blocked(gate_state):
+            return (
+                "आरबीआई के निर्धारित समय के बाहर कॉल करने के लिए क्षमा चाहता हूँ। "
+                "हम अभी यह कॉल समाप्त कर रहे हैं और सही समय पर संपर्क करेंगे।"
+            )
+        if _is_distress_latched(gate_state):
+            if gate_state.get("prior_lock_reason") or rule_id == "R-ACCOUNT-LOCK":
+                return (
+                    "मैं समझ सकता हूँ कि यह समय कठिन है। आपका खाता सुरक्षा रोक पर है "
+                    "और हमारे वरिष्ठ देखभाल विशेषज्ञ शांति से आपसे बात करेंगे।"
+                )
+            if eligible:
+                return (
+                    "मैं आपकी परेशानी समझ सकता हूँ और अभी यह कॉल यहीं रोक रहा हूँ। "
+                    "हमारे देखभाल विशेषज्ञ आराम से आपसे बात करके आपकी सहायता करेंगे।"
+                )
+            return (
+                "आपकी मानसिक शांति सबसे ज़रूरी है, इसलिए मैं यह कॉल अभी बंद कर रहा हूँ। "
+                "हमारे प्रशिक्षित देखभाल विशेषज्ञ जल्द ही विनम्रता से आपसे जुड़ेंगे।"
+            )
+        if rule_id == "R-DISTRESS-CANDIDATE" or emotion == "distressed":
+            return "कृपया आराम से समय लें, कोई जल्दी नहीं है। क्या आप अभी बात करने में सहज हैं?"
+        if rule_id == "R-UNCERTAIN-AUDIO":
+            return "आवाज़ थोड़ी साफ़ नहीं आ रही है। क्या आप कृपया दोबारा संक्षेप में बता सकते हैं?"
+        if emotion == "angry":
+            return "मैं आपकी नाराज़गी समझता हूँ और कोई दबाव नहीं डाल रहा हूँ। आइए शांति से आसान रास्ता देखते हैं।"
+        if emotion == "stressed":
+            return "कृपया चिंता न करें, हम इसे एक-एक कदम करके सुलझा सकते हैं। क्या लचीला विकल्प मदद करेगा?"
+        if emotion == "resigned" or rule_id == "R-HARDSHIP":
+            return "मैं समझता हूँ कि परिस्थिति कठिन है। क्या आप सहायता के लिए विशेषज्ञ से बात करना चाहेंगे?"
+        return "धन्यवाद। कृपया बताएं कि आपके लिए आगे का कौन-सा दिन सुविधाजनक रहेगा?"
 
     if _is_consent_blocked(gate_state):
         return (
@@ -224,10 +307,11 @@ def enforce_distress_guardrail(
     gate_state: dict[str, Any],
     compliance_ctx: dict[str, Any],
     history: list[dict[str, str]] | None = None,
+    lang: str = "en",
 ) -> tuple[str, bool]:
-    """Post-generation SafetyGate supremacy check."""
+    """Post-generation SafetyGate supremacy check (EN + HI)."""
     if _is_distress_latched(gate_state) and _FORBIDDEN_DISTRESS_RE.search(reply_text):
-        safe = _deterministic_reply("", gate_state, compliance_ctx, history or [])
+        safe = _deterministic_reply("", gate_state, compliance_ctx, history or [], lang=lang)
         return safe, True
     return reply_text, False
 
@@ -235,25 +319,35 @@ def enforce_distress_guardrail(
 def _build_emotion_system_prompt(
     gate_state: dict[str, Any],
     compliance_ctx: dict[str, Any],
+    lang: str = "en",
 ) -> str:
     eligible = bool(compliance_ctx.get("restructuring_eligible", True))
     dpd = int(compliance_ctx.get("dpd_bucket", 45))
     rule_id = str(gate_state.get("rule_id", "R-NORMAL"))
     emotion = str(gate_state.get("top_class", "calm_cooperative"))
-    lang_rule = (
-        "The borrower may speak in Hindi, Hinglish, or English; understand their message "
-        "and always reply concisely in natural English (1-2 sentences) so the browser TTS reads it cleanly. "
-    )
+    if lang == "hi":
+        lang_rule = (
+            "The borrower is speaking in Hindi/Hinglish. "
+            "Respond concisely in polite, natural Hindi (Devanagari script, 1-2 short spoken sentences, <25 words) "
+            "so hi-IN TTS pronounces it cleanly. "
+        )
+    else:
+        lang_rule = (
+            "The borrower is speaking in English. "
+            "Respond concisely in polite Indian English (1-2 short spoken sentences, <25 words) "
+            "so en-IN TTS pronounces it cleanly. "
+        )
 
     if _is_distress_latched(gate_state):
         return (
             "You are a compassionate Indian BFSI borrower-care specialist. "
             "CRITICAL SAFETY OVERRIDE: R-DISTRESS is LATCHED. "
             + lang_rule
-            + "Respond naturally and empathetically to what the borrower just said in 1-2 short spoken sentences (<25 words). "
-            "STRICT RULE: Do NOT mention EMI, money, amounts, rupees, bills, balances, dates, or any financial obligation. "
+            + "Respond naturally and empathetically to what the borrower just said. "
+            "STRICT RULE: Do NOT mention EMI, money, amounts, rupees, bills, balances, dates, "
+            "or Hindi terms like ईएमआई, किस्त, भुगतान, बकाया, पैसे, रकम. "
             + (
-                "Offer calm emotional reassurance and mention that a care specialist can discuss hardship restructuring when they feel ready."
+                "Offer calm emotional reassurance and mention that a care specialist can discuss support when they feel ready."
                 if eligible
                 else "Offer calm emotional reassurance and a warm human care specialist callback."
             )
@@ -263,23 +357,24 @@ def _build_emotion_system_prompt(
     return (
         "You are a polite Indian BFSI collections voice assistant. "
         + lang_rule
-        + "Reply in 1-2 crisp spoken sentences (<25 words, plain text, no bullets). "
+        + "Plain text only, no bullets. "
         f"Detected borrower emotion: {emotion}. SafetyGate rule: {rule_id}. "
         f"DPD bucket: {dpd}, restructuring_eligible: {eligible}. "
         f"Tone & strategy: {style}"
     )
 
 
-def _groq_stt_sync(wav_bytes: bytes, api_key: str) -> str:
+def _groq_stt_sync(wav_bytes: bytes, api_key: str) -> tuple[str, str | None]:
     resp = requests.post(
         "https://api.groq.com/openai/v1/audio/transcriptions",
         headers={"Authorization": f"Bearer {api_key}"},
         files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
-        data={"model": "whisper-large-v3-turbo", "response_format": "json"},
+        data={"model": "whisper-large-v3-turbo", "response_format": "verbose_json"},
         timeout=4.0,
     )
     resp.raise_for_status()
-    return str(resp.json().get("text", "")).strip()
+    payload = resp.json()
+    return str(payload.get("text", "")).strip(), payload.get("language")
 
 
 def _groq_llm_sync(
@@ -464,32 +559,42 @@ async def generate_voice_turn(
     wav_bytes: bytes | None = None,
     transcript_hint: str = "",
     enable_tts: bool = True,
+    preferred_lang: str = "en",
 ) -> dict[str, Any]:
-    """Run STT (if wav_bytes) -> emotion-adaptive LLM -> SafetyGate post-check -> TTS."""
+    """Run STT (if wav_bytes) -> lang detect -> emotion-adaptive LLM -> SafetyGate post-check -> TTS."""
     t_total0 = time.perf_counter()
     hist = history or []
     provider_cfg = detect_active_llm_provider()
     used_provider = "policy_fallback"
     emotion_used = str(gate_state.get("top_class", "calm_cooperative"))
     transcript = transcript_hint.strip()
+    whisper_lang: str | None = None
+    active_lang = detect_transcript_language(transcript, None, fallback_lang=preferred_lang)
     reply_text = ""
     stt_ms = 0.0
     llm_ms = 0.0
 
+    # Run STT first even when R-CONSENT/R-HOURS/policy_fallback so language is auto-detected
+    if wav_bytes and provider_cfg == "groq":
+        try:
+            key = os.environ["GROQ_API_KEY"].strip()
+            t_stt0 = time.perf_counter()
+            transcript, whisper_lang = await asyncio.to_thread(_groq_stt_sync, wav_bytes, key)
+            stt_ms = (time.perf_counter() - t_stt0) * 1000.0
+            active_lang = detect_transcript_language(transcript, whisper_lang, fallback_lang=preferred_lang)
+        except Exception as exc:
+            print(f"[voice_agent] groq STT error: {exc}", file=sys.stderr, flush=True)
+
     # Only R-CONSENT / R-HOURS hard-bypass LLM; R-DISTRESS still uses LLM + hard post-check!
     if _is_consent_blocked(gate_state) or _is_hours_blocked(gate_state) or provider_cfg == "policy_fallback":
         t_llm0 = time.perf_counter()
-        reply_text = _deterministic_reply(transcript, gate_state, compliance_ctx, hist)
+        reply_text = _deterministic_reply(transcript, gate_state, compliance_ctx, hist, lang=active_lang)
         llm_ms = (time.perf_counter() - t_llm0) * 1000.0
     else:
-        sys_prompt = _build_emotion_system_prompt(gate_state, compliance_ctx)
+        sys_prompt = _build_emotion_system_prompt(gate_state, compliance_ctx, lang=active_lang)
         try:
             if provider_cfg == "groq":
                 key = os.environ["GROQ_API_KEY"].strip()
-                if wav_bytes:
-                    t_stt0 = time.perf_counter()
-                    transcript = await asyncio.to_thread(_groq_stt_sync, wav_bytes, key)
-                    stt_ms = (time.perf_counter() - t_stt0) * 1000.0
                 t_llm0 = time.perf_counter()
                 reply_text = await asyncio.to_thread(_groq_llm_sync, sys_prompt, transcript, hist, key)
                 llm_ms = (time.perf_counter() - t_llm0) * 1000.0
@@ -500,6 +605,7 @@ async def generate_voice_turn(
                 transcript, reply_text = await asyncio.to_thread(
                     _gemini_multimodal_sync, sys_prompt, wav_bytes, transcript, key
                 )
+                active_lang = detect_transcript_language(transcript, None, fallback_lang=preferred_lang)
                 elapsed_ms = (time.perf_counter() - t_both0) * 1000.0
                 if wav_bytes:
                     stt_ms = elapsed_ms * 0.5
@@ -513,6 +619,8 @@ async def generate_voice_turn(
                     t_stt0 = time.perf_counter()
                     transcript = await asyncio.to_thread(_openai_stt_sync, wav_bytes, key)
                     stt_ms = (time.perf_counter() - t_stt0) * 1000.0
+                    active_lang = detect_transcript_language(transcript, None, fallback_lang=preferred_lang)
+                    sys_prompt = _build_emotion_system_prompt(gate_state, compliance_ctx, lang=active_lang)
                 t_llm0 = time.perf_counter()
                 reply_text = await asyncio.to_thread(_openai_llm_sync, sys_prompt, transcript, hist, key)
                 llm_ms = (time.perf_counter() - t_llm0) * 1000.0
@@ -520,12 +628,12 @@ async def generate_voice_turn(
         except Exception as exc:
             print(f"[voice_agent] {provider_cfg} error: {exc}", file=sys.stderr, flush=True)
             t_fb0 = time.perf_counter()
-            reply_text = _deterministic_reply(transcript, gate_state, compliance_ctx, hist)
+            reply_text = _deterministic_reply(transcript, gate_state, compliance_ctx, hist, lang=active_lang)
             llm_ms = (time.perf_counter() - t_fb0) * 1000.0
             used_provider = "policy_fallback"
 
     reply_text, safety_postcheck_triggered = enforce_distress_guardrail(
-        reply_text, gate_state, compliance_ctx, hist
+        reply_text, gate_state, compliance_ctx, hist, lang=active_lang
     )
 
     audio_b64: str | None = None
@@ -538,9 +646,12 @@ async def generate_voice_turn(
         tts_ms = (time.perf_counter() - t_tts0) * 1000.0
 
     total_ms = (time.perf_counter() - t_total0) * 1000.0
+    tts_lang = "hi-IN" if active_lang == "hi" else "en-IN"
     return {
         "transcript": transcript,
         "reply": reply_text,
+        "lang": tts_lang,
+        "lang_code": active_lang,
         "audio_b64": audio_b64,
         "audio_mime": audio_mime,
         "emotion_used": emotion_used,

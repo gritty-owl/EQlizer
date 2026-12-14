@@ -21,6 +21,7 @@
       background-color: #111113;
       border: 1px solid rgba(255, 255, 255, 0.08);
     }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
     .scrollbar-thin::-webkit-scrollbar { width: 5px; }
     .scrollbar-thin::-webkit-scrollbar-track { background: transparent; }
     .scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 9999px; }
@@ -29,22 +30,22 @@
 <body class="h-screen overflow-hidden flex flex-col selection:bg-zinc-700 selection:text-white">
 
   <!-- Top Bar (56px) -->
-  <header class="h-14 shrink-0 border-b border-white/[0.08] bg-[#09090b]/95 px-5 flex items-center justify-between gap-4 z-20">
-    <div class="flex items-center gap-3 min-w-0">
-      <div class="h-7 w-7 rounded-md bg-white/[0.06] border border-white/[0.1] flex items-center justify-center text-xs font-semibold text-zinc-100">EQ</div>
-      <span class="text-sm font-semibold tracking-tight text-zinc-100 truncate">EQlizer Live Guardrail Console</span>
-      <span id="pillVersion" class="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 font-mono text-[10px] text-sky-300 shrink-0">v7.0</span>
-      <span id="pillGatePoint" class="hidden sm:inline font-mono text-[10px] text-zinc-400 shrink-0">tau=0.55 &middot; k/n=5/7</span>
-      <span class="hidden xl:inline text-[10px] text-zinc-500 truncate">Core Engine: EQlizer v7.0 Zero-ASR Acoustic SafetyGate (CPU ONNX) &middot; Demo Harness: Swappable Voice Agent Wrapper</span>
-      <div class="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.07] text-[11px]">
+  <header class="h-14 shrink-0 border-b border-white/[0.08] bg-[#09090b]/95 px-3 lg:px-5 flex items-center justify-between gap-2 lg:gap-4 z-20 overflow-hidden">
+    <div class="flex items-center gap-2 lg:gap-2.5 min-w-0">
+      <div class="h-7 w-7 shrink-0 rounded-md bg-white/[0.06] border border-white/[0.1] flex items-center justify-center text-xs font-semibold text-zinc-100">EQ</div>
+      <span class="text-xs lg:text-sm font-semibold tracking-tight text-zinc-100 whitespace-nowrap">EQlizer Live Console</span>
+      <span id="pillVersion" class="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 font-mono text-[10px] text-sky-300 shrink-0 whitespace-nowrap">v7.0</span>
+      <span id="pillGatePoint" class="hidden md:inline font-mono text-[10px] text-zinc-400 shrink-0 whitespace-nowrap">tau=0.55 &middot; k/n=5/7</span>
+      <span class="hidden 2xl:inline text-[10px] text-zinc-500 truncate">Core Engine: EQlizer v7.0 Zero-ASR Acoustic SafetyGate (CPU ONNX) &middot; Demo Harness: Swappable Voice Agent Wrapper</span>
+      <div class="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.07] text-[11px] shrink-0 whitespace-nowrap">
         <span id="wsDot" class="h-1.5 w-1.5 rounded-full bg-rose-500"></span>
         <span id="wsStatusText" class="text-zinc-400">Offline</span>
       </div>
     </div>
 
-    <div class="flex items-center gap-2.5">
+    <div class="flex items-center gap-1.5 lg:gap-2 shrink-0">
       <!-- Compact Telemetry Readout -->
-      <div id="topReadout" class="hidden md:flex items-center gap-2 px-3 py-1 rounded-md bg-[#111113] border border-white/[0.08] text-[11px] font-mono text-zinc-400">
+      <div id="topReadout" class="hidden xl:flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#111113] border border-white/[0.08] text-[11px] font-mono text-zinc-400 whitespace-nowrap tabular-nums">
         <span>EQ <strong id="pillEqLatency" class="text-zinc-200 font-medium">--ms</strong></span>
         <span class="text-zinc-600">&middot;</span>
         <span>Turn <strong id="pillTurnLatency" class="text-zinc-200 font-medium">--ms</strong></span>
@@ -55,31 +56,31 @@
       </div>
 
       <!-- 1-Click Agent Mute (Monitor-Only) Pill -->
-      <button id="btnAgentMute" class="px-2.5 py-1.5 rounded-md border border-sky-500/30 bg-sky-500/10 text-sky-300 text-xs font-medium flex items-center gap-1.5 hover:bg-sky-500/15 transition">
-        <span id="agentMuteDot" class="h-1.5 w-1.5 rounded-full bg-sky-400"></span>
+      <button id="btnAgentMute" class="px-2 lg:px-2.5 py-1.5 rounded-md border border-sky-500/30 bg-sky-500/10 text-sky-300 text-[11px] lg:text-xs font-medium flex items-center gap-1.5 hover:bg-sky-500/15 transition whitespace-nowrap">
+        <span id="agentMuteDot" class="h-1.5 w-1.5 rounded-full bg-sky-400 shrink-0"></span>
         <span id="agentMuteText">Agent: ON</span>
       </button>
 
       <!-- 1-Click DPDP Consent Pill -->
-      <button id="btnQuickConsent" class="px-2.5 py-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 text-xs font-medium flex items-center gap-1.5 hover:bg-emerald-500/15 transition">
-        <span id="quickConsentDot" class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+      <button id="btnQuickConsent" class="px-2 lg:px-2.5 py-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 text-[11px] lg:text-xs font-medium flex items-center gap-1.5 hover:bg-emerald-500/15 transition whitespace-nowrap">
+        <span id="quickConsentDot" class="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"></span>
         <span id="quickConsentText">DPDP Consent ON</span>
       </button>
 
       <!-- Compliance Drawer Toggle -->
-      <button id="btnOpenDrawer" class="px-3 py-1.5 rounded-md surface hover:bg-white/[0.06] text-xs font-medium text-zinc-300 transition">
+      <button id="btnOpenDrawer" class="px-2.5 lg:px-3 py-1.5 rounded-md surface hover:bg-white/[0.06] text-[11px] lg:text-xs font-medium text-zinc-300 transition whitespace-nowrap">
         Compliance
       </button>
 
       <!-- Start / End Call -->
-      <button id="btnCallToggle" class="px-4 py-1.5 rounded-md bg-zinc-100 hover:bg-white text-zinc-950 text-xs font-semibold transition">
+      <button id="btnCallToggle" class="px-3 lg:px-4 py-1.5 rounded-md bg-zinc-100 hover:bg-white text-zinc-950 text-[11px] lg:text-xs font-semibold transition whitespace-nowrap">
         Start Call
       </button>
     </div>
   </header>
 
   <!-- Main 2-Column Stage (65% Left / 35% Right) -->
-  <main class="flex-1 min-h-0 p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 max-w-[1600px] w-full mx-auto">
+  <main class="flex-1 min-h-0 p-3 lg:p-4 grid grid-cols-1 lg:grid-cols-12 gap-3 lg:gap-4 max-w-[1600px] w-full mx-auto overflow-hidden">
 
     <!-- LEFT / MAIN COLUMN (65% -> 8 cols): Safety Strip + Transcript + Control Dock -->
     <section class="lg:col-span-8 flex flex-col gap-3 min-h-0">
@@ -105,7 +106,7 @@
       </div>
 
       <!-- Live Conversation Feed -->
-      <div class="surface rounded-lg flex-1 min-h-0 flex flex-col">
+      <div class="surface rounded-lg flex-1 min-h-0 flex flex-col overflow-hidden">
         <div class="px-4 py-2.5 border-b border-white/[0.06] flex items-center justify-between shrink-0">
           <span class="text-xs font-medium text-zinc-400">Conversation</span>
           <div class="flex items-center gap-2 text-[11px] text-zinc-400">
@@ -152,7 +153,7 @@
           </button>
 
           <!-- Backup Clip Popover -->
-          <div id="clipsPopover" class="hidden absolute bottom-16 right-3 w-80 surface rounded-lg p-3.5 shadow-2xl z-30 space-y-2.5">
+          <div id="clipsPopover" class="hidden absolute bottom-16 right-3 w-80 max-h-[60vh] overflow-y-auto scrollbar-thin surface rounded-lg p-3.5 shadow-2xl z-50 space-y-2.5">
             <div class="flex items-center justify-between">
               <span class="text-xs font-semibold text-zinc-200">Backup Recordings (16 kHz)</span>
               <button id="btnCloseClips" class="text-xs text-zinc-500 hover:text-zinc-300">&times;</button>
@@ -180,24 +181,24 @@
     </section>
 
     <!-- RIGHT COLUMN (35% -> 4 cols): Clean Acoustic Telemetry & Audit -->
-    <aside class="lg:col-span-4 flex flex-col gap-3 min-h-0">
+    <aside class="lg:col-span-4 flex flex-col gap-3 min-h-0 overflow-hidden">
 
       <!-- 1 Hz Arousal & Valence -->
-      <div class="surface rounded-lg p-4 shrink-0">
-        <div class="flex items-center justify-between mb-2">
+      <div class="surface rounded-lg p-3.5 shrink-0">
+        <div class="flex items-center justify-between mb-1.5">
           <span class="text-xs font-medium text-zinc-400">Arousal &amp; Valence (1 Hz)</span>
-          <span id="tickCounter" class="text-[11px] font-mono text-zinc-500">t = 0s</span>
+          <span id="tickCounter" class="text-[11px] font-mono text-zinc-500 tabular-nums">t = 0s</span>
         </div>
-        <div class="h-36">
+        <div class="h-32 xl:h-36">
           <canvas id="avChart"></canvas>
         </div>
       </div>
 
       <!-- 5-Emotion Horizontal Bars -->
-      <div class="surface rounded-lg p-4 shrink-0">
+      <div class="surface rounded-lg p-3.5 shrink-0">
         <div class="flex items-center justify-between mb-2">
           <span class="text-xs font-medium text-zinc-400">Acoustic Emotion</span>
-          <span class="text-[11px] font-mono text-zinc-400">
+          <span class="text-[11px] font-mono text-zinc-400 tabular-nums">
             Distress <strong id="distressProbText" class="text-rose-400 font-semibold">0.0%</strong>
           </span>
         </div>

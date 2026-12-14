@@ -161,6 +161,7 @@ async def ws_call(websocket: WebSocket) -> None:
     rt = get_runtime()
     session: LiveCallSession | None = None
     history: list[dict[str, str]] = []
+    session_lang: str = "en"
     send_lock = asyncio.Lock()
     in_flight_task: asyncio.Task[None] | None = None
     enable_tts_default = True
@@ -192,6 +193,7 @@ async def ws_call(websocket: WebSocket) -> None:
         enable_tts: bool,
         interrupted_by_latch: bool = False,
     ) -> None:
+        nonlocal session_lang
         if sess.agent_muted:
             return
         try:
@@ -203,7 +205,9 @@ async def ws_call(websocket: WebSocket) -> None:
                 wav_bytes=wav_bytes,
                 transcript_hint=transcript_hint,
                 enable_tts=enable_tts,
+                preferred_lang=session_lang,
             )
+            session_lang = str(turn.get("lang_code", session_lang))
             if turn["transcript"]:
                 history.append({"role": "user", "content": turn["transcript"]})
             history.append({"role": "assistant", "content": turn["reply"]})
@@ -280,6 +284,7 @@ async def ws_call(websocket: WebSocket) -> None:
                 enable_tts_default = bool(msg.get("enable_tts", True))
                 session = rt.create_session(cfg)
                 history = []
+                session_lang = "en"
                 state = session.get_state()
                 turn = None
                 if not session.agent_muted:
@@ -332,6 +337,7 @@ async def ws_call(websocket: WebSocket) -> None:
                     cfg["silence_ms"] = session.silence_ms
                 session = rt.create_session(cfg)
                 history = []
+                session_lang = "en"
                 state = session.get_state()
                 await _send_json_safe(
                     {

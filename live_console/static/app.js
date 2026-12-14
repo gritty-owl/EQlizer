@@ -26,27 +26,34 @@
   let animFrameId = null;
   let currentAudioEl = null;
   let cachedSpeechVoice = null;
+  let activeUtterance = null;
+  let speakTimer = null;
   let pcmQueue = [];
   let hasVoicedEmotion = false;
   const TARGET_SR = 16000;
   const CHUNK_SAMPLES = 4000; // 250 ms @ 16 kHz
 
-  function resolvePreferredSpeechVoice() {
+  function resolvePreferredSpeechVoice(targetLang = "en-IN", text = "") {
     if (!window.speechSynthesis) return null;
     const voices = window.speechSynthesis.getVoices();
-    if (!voices || !voices.length) return cachedSpeechVoice;
-    if (cachedSpeechVoice && voices.some((v) => v.name === cachedSpeechVoice.name)) {
-      return cachedSpeechVoice;
+    if (!voices || !voices.length) return null;
+    const hasDevanagari = /[\u0900-\u097F]/.test(String(text || ""));
+    const isHindi = hasDevanagari || (typeof targetLang === "string" && targetLang.toLowerCase().startsWith("hi"));
+    if (isHindi) {
+      return (
+        voices.find((v) => v.lang.toLowerCase().startsWith("hi") && v.localService === true) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith("hi") && /स्वरा|swara|मधुर|madhur/i.test(v.name)) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith("hi")) ||
+        null
+      );
     }
-    const preferred =
-      voices.find((v) => /natural/i.test(v.name) && /en[-_]?in/i.test(v.lang)) ||
-      voices.find((v) => /en[-_]?in/i.test(v.lang)) ||
-      voices.find((v) => /natural/i.test(v.name) && /^en/i.test(v.lang)) ||
-      voices.find((v) => /google/i.test(v.name) && /^en/i.test(v.lang)) ||
-      voices.find((v) => /^en/i.test(v.lang)) ||
-      voices[0];
-    cachedSpeechVoice = preferred || null;
-    return cachedSpeechVoice;
+    return (
+      voices.find((v) => v.lang.toLowerCase().startsWith("en-in") && v.localService === true) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith("en") && v.localService === true) ||
+      voices.find((v) => /neerja|prabhat|aria/i.test(v.name)) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith("en")) ||
+      null
+    );
   }
 
   if (window.speechSynthesis) {
@@ -88,6 +95,7 @@
     options: {
       responsive: true,
       maintainAspectRatio: false,
+      devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
       animation: false,
       scales: {
         y: {
@@ -113,7 +121,7 @@
       <div>
         <div class="flex justify-between text-[11px] mb-1">
           <span class="text-zinc-300">${e.label}</span>
-          <span id="probVal_${e.key}" class="font-mono text-zinc-400">0.0%</span>
+          <span id="probVal_${e.key}" class="font-mono text-zinc-400 tabular-nums">--</span>
         </div>
         <div class="w-full h-1 rounded-full bg-white/[0.06] overflow-hidden">
           <div id="probBar_${e.key}" class="${e.color} h-full transition-all duration-120" style="width: 0%"></div>
@@ -312,12 +320,16 @@
 
     const wrap = document.createElement("div");
     wrap.className = role === "user" ? "flex justify-end" : "flex justify-start";
+    const langPill = meta.lang
+      ? `<span class="px-1.5 py-0.5 rounded bg-white/[0.06] font-mono text-[10px] text-zinc-300 uppercase">${/^hi/i.test(meta.lang) ? "HI" : "EN"}</span>`
+      : "";
 
     if (role === "user") {
       wrap.innerHTML = `
         <div class="max-w-[78%] rounded-lg bg-zinc-800/80 border border-white/[0.08] px-3.5 py-2.5 text-xs text-zinc-100">
           <div class="flex items-center gap-2 mb-1">
             <span class="font-medium text-zinc-300">Borrower</span>
+            ${langPill}
             ${meta.emotion ? `<span class="px-1.5 py-0.5 rounded bg-black/30 font-mono text-[10px] text-zinc-400">${meta.emotion}</span>` : ""}
           </div>
           <p class="leading-relaxed">${escapeHtml(text || "(Audio utterance)")}</p>
@@ -333,6 +345,7 @@
       card.innerHTML = `
         <div class="flex items-center gap-2 mb-1">
           <span class="font-medium ${meta.latched ? "text-rose-300" : "text-emerald-400"}">Agent</span>
+          ${langPill}
           <span class="px-1.5 py-0.5 rounded bg-black/30 font-mono text-[10px] text-zinc-400 uppercase">${meta.provider || "fallback"}</span>
           ${meta.interrupted ? `<span class="px-1.5 py-0.5 rounded bg-rose-600 text-[10px] text-white font-semibold">LATCH OVERRIDE</span>` : ""}
         </div>
@@ -347,7 +360,7 @@
       const replayBtn = document.createElement("button");
       replayBtn.className = "ml-auto text-[10px] text-zinc-400 hover:text-zinc-200 underline";
       replayBtn.textContent = "Replay";
-      replayBtn.onclick = () => playAgentAudio(meta.audio_b64, meta.audio_mime, text);
+      replayBtn.onclick = () => playAgentAudio(meta.audio_b64, meta.audio_mime, text, meta.lang);
       card.querySelector(".flex.items-center.gap-2.mb-1").appendChild(replayBtn);
 
       wrap.appendChild(card);
@@ -368,7 +381,12 @@
       player.pause();
       player.currentTime = 0;
     }
-    isPlayingRecording = false;
+    if (isPlayingRecording) {
+      isPlayingRecording = false;
+      if (callActive && !isAgentSpeaking) {
+        setLiveState(pttMode ? "Push-to-Talk Ready" : "Listening", "bg-emerald-400");
+      }
+    }
   }
 
   // Hard Zero-Echo Gate Audio Playback
@@ -377,7 +395,12 @@
       currentAudioEl.pause();
       currentAudioEl = null;
     }
+    if (speakTimer) {
+      clearTimeout(speakTimer);
+      speakTimer = null;
+    }
     if (window.speechSynthesis) {
+      activeUtterance = null;
       window.speechSynthesis.cancel();
     }
     if (isAgentSpeaking) {
@@ -386,7 +409,50 @@
     }
   }
 
-  function playAgentAudio(audioB64, audioMime, fallbackText) {
+  function speakText(text, lang, onFinish) {
+    if (!window.speechSynthesis || !text) {
+      if (onFinish) onFinish();
+      return;
+    }
+    if (speakTimer) {
+      clearTimeout(speakTimer);
+      speakTimer = null;
+    }
+    const hasDevanagari = /[\u0900-\u097F]/.test(String(text || ""));
+    const isHindi = hasDevanagari || (typeof lang === "string" && lang.toLowerCase().startsWith("hi"));
+    const utter = new SpeechSynthesisUtterance(text);
+    const matchedVoice = resolvePreferredSpeechVoice(lang, text);
+    if (matchedVoice) {
+      utter.voice = matchedVoice;
+    }
+    utter.lang = matchedVoice ? matchedVoice.lang : (isHindi ? "hi-IN" : "en-US");
+    utter.rate = 1.04;
+    activeUtterance = utter;
+    utter.onend = () => {
+      activeUtterance = null;
+      if (onFinish) onFinish();
+    };
+    utter.onerror = () => {
+      activeUtterance = null;
+      if (onFinish) onFinish();
+    };
+    console.log("[TTS]", isHindi ? "HI" : "EN", matchedVoice?.name || "default");
+    if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+      window.speechSynthesis.cancel();
+      speakTimer = setTimeout(() => {
+        speakTimer = null;
+        if (activeUtterance === utter) {
+          window.speechSynthesis.resume();
+          window.speechSynthesis.speak(utter);
+        }
+      }, 80);
+    } else {
+      window.speechSynthesis.resume();
+      window.speechSynthesis.speak(utter);
+    }
+  }
+
+  function playAgentAudio(audioB64, audioMime, fallbackText, lang = "en-IN") {
     if (agentMuted) {
       stopAgentPlayback();
       return;
@@ -415,16 +481,7 @@
       audio.onerror = finishPlayback;
       audio.play().catch(() => finishPlayback());
     } else if (window.speechSynthesis && fallbackText) {
-      const utter = new SpeechSynthesisUtterance(fallbackText);
-      const voice = resolvePreferredSpeechVoice();
-      if (voice) {
-        utter.voice = voice;
-        utter.lang = voice.lang;
-      }
-      utter.rate = 1.04;
-      utter.onend = finishPlayback;
-      utter.onerror = finishPlayback;
-      window.speechSynthesis.speak(utter);
+      speakText(fallbackText, lang, finishPlayback);
     } else {
       finishPlayback();
     }
@@ -581,7 +638,7 @@
           $("pillTts").textContent = (msg.agent_reply.tts_engine || "piper").toUpperCase();
           $("pillTurnLatency").textContent = `${Math.round(msg.agent_reply.timings?.total_ms || 0)}ms`;
           appendChatMessage("assistant", msg.agent_reply.reply, msg.agent_reply);
-          playAgentAudio(msg.agent_reply.audio_b64, msg.agent_reply.audio_mime, msg.agent_reply.reply);
+          playAgentAudio(msg.agent_reply.audio_b64, msg.agent_reply.audio_mime, msg.agent_reply.reply, msg.agent_reply.lang);
         }
         refreshAuditLog();
       } else if (msg.type === "recording_started") {
@@ -589,10 +646,12 @@
         const player = $("recordingAudioPlayer");
         if (player && player.src) {
           player.onplaying = () => {
+            setLiveState(`Playing ${msg.filename || "clip"}`, "bg-amber-400");
             sendWsJson({ type: "recording_playing" });
           };
           player.play().catch(() => {
             isPlayingRecording = false;
+            if (callActive && !isAgentSpeaking) setLiveState(pttMode ? "Push-to-Talk Ready" : "Listening", "bg-emerald-400");
             sendWsJson({ type: "recording_playing" });
           });
         } else {
@@ -624,7 +683,7 @@
         $("pillTts").textContent = (msg.tts_engine || "piper").toUpperCase();
         $("pillTurnLatency").textContent = `${Math.round(msg.timings?.total_ms || 0)}ms`;
         if (msg.transcript) {
-          appendChatMessage("user", msg.transcript, { emotion: msg.emotion_used });
+          appendChatMessage("user", msg.transcript, { emotion: msg.emotion_used, lang: msg.lang });
         }
         appendChatMessage("assistant", msg.reply, {
           provider: msg.provider,
@@ -633,8 +692,9 @@
           audio_mime: msg.audio_mime,
           latched: msg.latched,
           interrupted: msg.interrupted_by_latch,
+          lang: msg.lang,
         });
-        playAgentAudio(msg.audio_b64, msg.audio_mime, msg.reply);
+        playAgentAudio(msg.audio_b64, msg.audio_mime, msg.reply, msg.lang);
       }
     };
   }
@@ -986,6 +1046,10 @@
 
   $("btnResetLocks").onclick = triggerLatchReset;
   $("btnUndoLatch").onclick = triggerLatchReset;
+
+  window.addEventListener("resize", () => {
+    if (avChart) avChart.resize();
+  });
 
   // Init
   initEmotionBars();

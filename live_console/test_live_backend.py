@@ -12,7 +12,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from live_console.server import app
-from live_console.voice_agent import _FORBIDDEN_DISTRESS_RE, enforce_distress_guardrail
+from live_console.voice_agent import (
+    _FORBIDDEN_DISTRESS_RE,
+    detect_transcript_language,
+    enforce_distress_guardrail,
+)
 
 
 def _make_16k_int16_speech_then_silence(speech_sec: float = 1.1, silence_sec: float = 0.9) -> list[bytes]:
@@ -443,5 +447,28 @@ def test_post_latch_telemetry_and_no_fake_calm() -> None:
             assert all(t["probs"]["calm_cooperative"] < 0.99 for t in voiced_angry)
 
         client.post("/api/audit_reset")
+
+
+def test_bilingual_hindi_detection_and_distress_guardrail() -> None:
+    """Verify automatic HI/EN language detection and bilingual distress guardrail."""
+    assert detect_transcript_language("मेरी नौकरी चली गई है, बहुत परेशान हूँ") == "hi"
+    assert detect_transcript_language("bhai paise nahi hain abhi, bahut pareshan hoon") == "hi"
+    assert detect_transcript_language("Can I pay next Friday?", whisper_lang="hindi") == "hi"
+    assert detect_transcript_language("I can pay my installment on Friday.", whisper_lang="english") == "en"
+
+    # Hindi LLM leak of EMI/kist/bhugtan must be blocked when R-DISTRESS is latched
+    for bad_hi in (
+        "कृपया अपनी ईएमआई का भुगतान कल तक कर दें।",
+        "आपकी किस्त बकाया है, कृपया तुरंत जमा करें।",
+    ):
+        safe_hi, triggered = enforce_distress_guardrail(
+            bad_hi,
+            gate_state={"latched": True, "rule_id": "R-DISTRESS"},
+            compliance_ctx={"restructuring_eligible": True, "dpd_bucket": 45},
+            lang="hi",
+        )
+        assert triggered is True
+        assert not _FORBIDDEN_DISTRESS_RE.search(safe_hi)
+        assert any("\u0900" <= ch <= "\u097f" for ch in safe_hi)
 
 
