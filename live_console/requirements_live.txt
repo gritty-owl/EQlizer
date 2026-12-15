@@ -1,4 +1,6 @@
 fastapi
 uvicorn[standard]
-edge-tts
 python-dotenv
+python-multipart
+requests
+httpx
