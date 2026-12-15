@@ -1,0 +1,6 @@
+.env
+live_demo_audit.db*
+recordings/
+piper_voice/
+__pycache__/
+*.pyc
