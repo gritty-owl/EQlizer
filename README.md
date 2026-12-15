@@ -221,9 +221,9 @@ pip install -r requirements.txt
 > **Windows Wheel Note:** [requirements.txt](requirements.txt) intentionally pins `pandas==2.2.3` (avoids Windows Smart App Control blocks on newer `pandas 3.x` wheels) and includes `onnx>=1.16` for HistGBDT ONNX export.  
 > *(Optional — NVIDIA GPU local retraining only):* `.\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu124`
 
-### 3. Fetch & Verify Pretrained ONNX Models (354.8 MiB / 372 MB)
+### 3. Download & Verify Pretrained ONNX Models (`219.47 MiB` Download / `354.8 MiB` Unpacked)
 
-Because `models/ssl_pstn_6l_v7_fp32.onnx` (`364.0 MB`) exceeds GitHub's `100 MB` per-file Git push limit (and Git LFS bandwidth caps risk breaking clean judge clones), pretrained weights are **gitignored** and pinned by SHA-256 in [models_manifest.json](models_manifest.json) for 1-command download from GitHub Releases (`v7.0-models`). *(You can skip this step if you only want `--cached` demo replay and safety/CRM unit tests.)*
+Because `models/ssl_pstn_6l_v7_fp32.onnx` (`364.0 MB`) exceeds GitHub's `100 MB` per-file Git push limit (and Git LFS bandwidth caps risk breaking clean judge clones), pretrained weights are **gitignored** and hosted via **[GitHub Releases (`v7.0-models`)](https://github.com/gritty-owl/EQlizer/releases/tag/v7.0-models)** with SHA-256 checksum verification pinned in [models_manifest.json](models_manifest.json). *(You can skip this step if you only want `--cached` demo replay and safety/CRM unit tests.)*
 
 ```powershell
 # Windows PowerShell — downloads, extracts, and SHA-256-verifies all 8 files into models/
@@ -236,15 +236,19 @@ python3 scripts/fetch_models.py
 ```
 
 <details>
-<summary><strong>Model Artifacts, Offline Archive / Google Drive Fallback & Author Release Packaging</strong></summary>
+<summary><strong>Model Artifacts, Offline Archive Transfer & Author Release Packaging</strong></summary>
 
-- **Manual / Offline Mirror (`--from-archive` or `--from-dir`):** If you downloaded the folder or archive manually from **[Google Drive (`EQlizer_v7.0_Models`)](https://drive.google.com/drive/folders/1zDqMq4cFQsuWvwXxkCMeh96ZxmCGbGW4)** (or another mirror via `--url <URL>` / `EQLIZER_MODELS_URL`), install and SHA-256-verify all 8 files in one step without manual folder moving:
+- **Manual / Airgapped Transfer (`--from-archive` or `--from-dir`):** If downloading `eqlizer-v7.0-models.tar.gz` on another machine from **[GitHub Releases (`v7.0-models`)](https://github.com/gritty-owl/EQlizer/releases/tag/v7.0-models)** (or using a custom mirror via `--url <URL>` / `EQLIZER_MODELS_URL`), install and SHA-256-verify all 8 files in one step:
   ```powershell
-  .\.venv\Scripts\python.exe scripts\fetch_models.py --from-archive <path_to_downloaded.zip_or_tar.gz>
+  .\.venv\Scripts\python.exe scripts\fetch_models.py --from-archive <path_to_eqlizer-v7.0-models.tar.gz>
   # or from an extracted folder:
   .\.venv\Scripts\python.exe scripts\fetch_models.py --from-dir <path_to_extracted_folder>
   ```
-- **Author Release Bundling (`--package`):** Build a deterministic `dist/eqlizer-v7.0-models.tar.gz` + `SHA256SUMS.txt` ready for `gh release create v7.0-models`:
+- **Verify Existing `models/` Checksums & ONNX Load (`--verify-only`):**
+  ```powershell
+  .\.venv\Scripts\python.exe scripts\fetch_models.py --verify-only
+  ```
+- **Author Release Bundling (`--package`):** Build a deterministic `dist/eqlizer-v7.0-models.tar.gz` + `SHA256SUMS.txt` for GitHub Releases:
   ```powershell
   .\.venv\Scripts\python.exe scripts\fetch_models.py --package
   ```

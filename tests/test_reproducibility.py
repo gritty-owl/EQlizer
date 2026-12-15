@@ -140,8 +140,7 @@ def test_fetch_models_over_http_archive_base_url_and_html_guard(tmp_path: Path) 
     for f in src_dir.iterdir():
         (serve_root / f.name).write_bytes(f.read_bytes())
     tar_path, _, _ = package_release_bundle(src_dir, manifest, out_dir=serve_root, archive_format="tar.gz")
-    (serve_root / "gdrive_page.bin").write_bytes(b"<html><body>Virus scan warning</body></html>")
-    (serve_root / "gdrive_page.html").write_text("<html>Drive</html>", encoding="utf-8")
+    (serve_root / "interstitial.html").write_text("<html>Not an archive</html>", encoding="utf-8")
 
     class _QuietHandler(SimpleHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:  # noqa: A002
@@ -190,7 +189,7 @@ def test_fetch_models_over_http_archive_base_url_and_html_guard(tmp_path: Path) 
         rc_html = fetch_models(
             models_dir=tmp_path / "html_models",
             manifest_path=manifest_p,
-            url=f"http://127.0.0.1:{port}/gdrive_page.html",
+            url=f"http://127.0.0.1:{port}/interstitial.html",
             skip_runtime_check=True,
         )
         assert rc_html == 2

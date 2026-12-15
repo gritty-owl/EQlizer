@@ -46,9 +46,9 @@ pip install -r requirements.txt
 
 ---
 
-## 3. Fetch & Verify Pretrained v7.0 Models (354.8 MiB / 372 MB)
+## 3. Download & Verify Pretrained v7.0 Models (`219.47 MiB` Download / `354.8 MiB` Unpacked)
 
-Per DPDP privacy and GitHub's `100 MB` per-file Git push limit (`ssl_pstn_6l_v7_fp32.onnx` is `364.0 MB`), `models/` artifacts are **gitignored** and pinned by SHA-256 in `models_manifest.json` for 1-command fetching from GitHub Releases (`v7.0-models`):
+Per DPDP privacy and GitHub's `100 MB` per-file Git push limit (`ssl_pstn_6l_v7_fp32.onnx` is `364.0 MB`), `models/` artifacts are **gitignored** and hosted via **[GitHub Releases (`v7.0-models`)](https://github.com/gritty-owl/EQlizer/releases/tag/v7.0-models)** with SHA-256 checksums pinned in `models_manifest.json`:
 
 ```powershell
 # Windows PowerShell (downloads, extracts, and SHA-256-verifies all 8 files into models/)
@@ -60,9 +60,9 @@ Per DPDP privacy and GitHub's `100 MB` per-file Git push limit (`ssl_pstn_6l_v7_
 python3 scripts/fetch_models.py
 ```
 
-If you downloaded the folder or archive manually from **[Google Drive (`EQlizer_v7.0_Models`)](https://drive.google.com/drive/folders/1zDqMq4cFQsuWvwXxkCMeh96ZxmCGbGW4)**, install and verify it cleanly into `models/` in one command:
+For offline/airgapped transfers where you already downloaded `eqlizer-v7.0-models.tar.gz` from the **[`v7.0-models` Release page](https://github.com/gritty-owl/EQlizer/releases/tag/v7.0-models)**, install and verify it cleanly into `models/` in one command:
 ```powershell
-.\.venv\Scripts\python.exe scripts\fetch_models.py --from-archive <path_to_downloaded.zip_or_tar.gz>
+.\.venv\Scripts\python.exe scripts\fetch_models.py --from-archive <path_to_eqlizer-v7.0-models.tar.gz>
 # or from an extracted folder:
 .\.venv\Scripts\python.exe scripts\fetch_models.py --from-dir <path_to_extracted_folder>
 ```

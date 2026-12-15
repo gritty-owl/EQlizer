@@ -5,11 +5,12 @@
   "license_tier": "research_nc",
   "release_tag": "v7.0-models",
   "archive_name": "eqlizer-v7.0-models.tar.gz",
+  "archive_sha256": "379939f588bd15a8568ddfbfee61a8209def79f0e6b81463c831bc545cf06743",
   "sources": {
     "github_release_archive": "https://github.com/gritty-owl/EQlizer/releases/download/v7.0-models/eqlizer-v7.0-models.tar.gz",
     "github_release_base_url": "https://github.com/gritty-owl/EQlizer/releases/download/v7.0-models",
-    "huggingface_resolve_base_url": "",
-    "google_drive_folder": "https://drive.google.com/drive/folders/1zDqMq4cFQsuWvwXxkCMeh96ZxmCGbGW4"
+    "github_release_page": "https://github.com/gritty-owl/EQlizer/releases/tag/v7.0-models",
+    "huggingface_resolve_base_url": ""
   },
   "artifacts": [
     {

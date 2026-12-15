@@ -249,7 +249,7 @@ def _download_url_to_file(url: str, dst: Path, label: str, timeout_sec: float = 
             if "text/html" in content_type:
                 raise ValueError(
                     f"URL returned HTML instead of binary model data ({url}). "
-                    "If downloading from Google Drive in a browser, pass --from-archive on the downloaded file."
+                    "Pass a direct archive/file URL or download manually and use --from-archive."
                 )
             total = resp.headers.get("Content-Length")
             total_bytes = int(total) if total and total.isdigit() else 0
@@ -479,14 +479,14 @@ def fetch_models(
                 print(f"[WARN] Source unavailable ({cand}): {exc}", file=sys.stderr)
 
         if not installed:
-            gdrive = manifest.sources.get("google_drive_folder", "")
+            release_page = manifest.sources.get("github_release_page", "")
             print(
                 "\n[ERROR] Could not download model weights automatically.\n"
                 f"  Last error: {last_err}\n"
                 "  Options:\n"
-                f"    1. Download the archive/folder manually from Google Drive:\n       {gdrive}\n"
+                f"    1. Download '{manifest.archive_name}' manually from GitHub Releases:\n       {release_page}\n"
                 "       Then install & verify in one command:\n"
-                "       python scripts/fetch_models.py --from-archive <downloaded_file.zip>\n"
+                f"       python scripts/fetch_models.py --from-archive <path_to_{manifest.archive_name}>\n"
                 "       # or if already extracted:\n"
                 "       python scripts/fetch_models.py --from-dir <extracted_folder>\n"
                 "    2. Or pass a direct mirror URL via --url <URL> / EQLIZER_MODELS_URL.\n"
