@@ -17,7 +17,6 @@ from pathlib import Path
 import numpy as np
 import scipy.signal as sig
 import soundfile as sf
-import torch
 from sklearn.linear_model import LogisticRegression, Ridge
 
 from eval.degrade import apply_amrnb_codec_8k, apply_burst_packet_loss, has_amrnb_encoder
@@ -36,15 +35,6 @@ from runtime.audio_dsp import (
 )
 from runtime.normaliser import NormaliserPriors, PriorClampedNormaliser, transform_speaker_corpus
 from runtime.opensmile_extractor import OpenSmileEGemapsExtractor
-from train.train_fusion import (
-    MaskedSentenceAdversary,
-    Tier0EGemapsMLP,
-    apply_calibration_to_head,
-    ccc_loss,
-    export_tier0_onnx,
-    focal_ce_loss,
-    ganin_lambda,
-)
 
 _HAS_AMRNB: bool | None = None
 
@@ -116,6 +106,16 @@ def run_tier0_pipeline(manifest_csv: Path, models_dir: Path, eval_dir: Path) -> 
 
     _train_main()
     return json.loads((eval_dir / "tier0_results.json").read_text(encoding="utf-8"))
+    import torch
+    from train.train_fusion import (
+        MaskedSentenceAdversary,
+        Tier0EGemapsMLP,
+        apply_calibration_to_head,
+        ccc_loss,
+        export_tier0_onnx,
+        focal_ce_loss,
+        ganin_lambda,
+    )
     with manifest_csv.open("r", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     if not rows:

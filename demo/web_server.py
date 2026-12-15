@@ -936,7 +936,15 @@ if __name__ == "__main__":
     ap.add_argument("--cached", action="store_true", help="Zero-CPU cached dynamic trace replay mode")
     args = ap.parse_args()
     server, web_app = create_server(host=args.host, port=args.port, db_path=args.db_path, cached_only=args.cached)
-    print(f"EQlizer v7.0 Dynamic Web Cockpit listening at http://{args.host}:{server.server_address[1]} (cached={args.cached})")
+    print(
+        f"EQlizer v7.0 Dynamic Web Cockpit listening at http://{args.host}:{server.server_address[1]} "
+        f"(cached={args.cached}, engine={web_app.model_label})"
+    )
+    if not args.cached and web_app.predictor is None:
+        print(
+            "[EQlizer] Pretrained ONNX models not found in 'models/' — using cached trace replay. "
+            "Download & verify models with: python scripts/fetch_models.py"
+        )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

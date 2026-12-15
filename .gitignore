@@ -27,6 +27,7 @@ data/raw/
 *.npz
 !data/processed/README.md
 archive.zip
+dist/
 models/
 models_v3_3_2_backup/
 models_v4_1_backup/

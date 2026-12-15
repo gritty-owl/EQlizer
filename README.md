@@ -221,11 +221,33 @@ pip install -r requirements.txt
 > **Windows Wheel Note:** [requirements.txt](requirements.txt) intentionally pins `pandas==2.2.3` (avoids Windows Smart App Control blocks on newer `pandas 3.x` wheels) and includes `onnx>=1.16` for HistGBDT ONNX export.  
 > *(Optional — NVIDIA GPU local retraining only):* `.\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu124`
 
-### 3. Download & Place Pretrained ONNX Models (~372 MB)
+### 3. Fetch & Verify Pretrained ONNX Models (354.8 MiB / 372 MB)
 
-Per DPDP privacy and GitHub file-size limits, `models/` artifacts are **gitignored**. *(You can skip this step if you only want `--cached` demo replay and safety/CRM unit tests.)*
+Because `models/ssl_pstn_6l_v7_fp32.onnx` (`364.0 MB`) exceeds GitHub's `100 MB` per-file Git push limit (and Git LFS bandwidth caps risk breaking clean judge clones), pretrained weights are **gitignored** and pinned by SHA-256 in [models_manifest.json](models_manifest.json) for 1-command download from GitHub Releases (`v7.0-models`). *(You can skip this step if you only want `--cached` demo replay and safety/CRM unit tests.)*
 
-Download all **8 trained ONNX & config artifacts** from **[Google Drive (`EQlizer_v7.0_Models`)](https://drive.google.com/drive/folders/1zDqMq4cFQsuWvwXxkCMeh96ZxmCGbGW4)** and place them into `<repo>/models/`:
+```powershell
+# Windows PowerShell — downloads, extracts, and SHA-256-verifies all 8 files into models/
+.\.venv\Scripts\python.exe scripts\fetch_models.py
+```
+
+```bash
+# macOS / Linux (or: make models)
+python3 scripts/fetch_models.py
+```
+
+<details>
+<summary><strong>Model Artifacts, Offline Archive / Google Drive Fallback & Author Release Packaging</strong></summary>
+
+- **Manual / Offline Mirror (`--from-archive` or `--from-dir`):** If you downloaded the folder or archive manually from **[Google Drive (`EQlizer_v7.0_Models`)](https://drive.google.com/drive/folders/1zDqMq4cFQsuWvwXxkCMeh96ZxmCGbGW4)** (or another mirror via `--url <URL>` / `EQLIZER_MODELS_URL`), install and SHA-256-verify all 8 files in one step without manual folder moving:
+  ```powershell
+  .\.venv\Scripts\python.exe scripts\fetch_models.py --from-archive <path_to_downloaded.zip_or_tar.gz>
+  # or from an extracted folder:
+  .\.venv\Scripts\python.exe scripts\fetch_models.py --from-dir <path_to_extracted_folder>
+  ```
+- **Author Release Bundling (`--package`):** Build a deterministic `dist/eqlizer-v7.0-models.tar.gz` + `SHA256SUMS.txt` ready for `gh release create v7.0-models`:
+  ```powershell
+  .\.venv\Scripts\python.exe scripts\fetch_models.py --package
+  ```
 
 | File in `models/` | Size | Role in Runtime Stack |
 |---|---:|---|
@@ -238,15 +260,23 @@ Download all **8 trained ONNX & config artifacts** from **[Google Drive (`EQlize
 | `ensemble_config.json` | `1.67 KB` | Calibrated ensemble blend weights, `causal_baseline_rho=0.28`, `ema_alpha_distress=0.65`, `gate_operating_point` (`tau=0.55, k=5/7`) |
 | `priors_egemaps_8k.npz` | `1.22 KB` | Speaker-equalized `pcen_v2_8k` population priors *(must match the trained ONNX weights in `models/`)* |
 
-### 4. Verify Canonical Runtime Load
+</details>
+
+### 4. Verify Reproducibility & Canonical Runtime Load
 
 ```powershell
-# Windows PowerShell (macOS/Linux: PYTHONPATH=. python -c ...)
+# Zero-corpus judge verification (SHA-256 models + live ONNX on demo/wavs/ + eval parity + Zero-ASR AST):
+.\.venv\Scripts\python.exe scripts\verify_reproducibility.py
+
+# Full verification (adds 211-mutant SafetyGate AST harness + pytest suites; macOS/Linux: make judge-check):
+.\.venv\Scripts\python.exe scripts\verify_reproducibility.py --full
+
+# Direct runtime stack load check:
 $env:PYTHONPATH = (Get-Location).Path
 .\.venv\Scripts\python.exe -c "import numpy as np; from runtime.loader import load_runtime_stack; s = load_runtime_stack('models'); out = s.predictor.predict(np.zeros(32000, np.float32), np.empty(0, np.float32), np.zeros(93, np.float32)); print('OK -> version:', s.model_version, 'schema:', s.dsp_schema, 'av:', round(out[0],3), round(out[1],3), 'p_distress_bin:', round(out[3],4))"
 ```
 
-*(Expected output: `OK -> version: eqlizer-v7.0 schema: pcen_v2_8k av: 0.666 -0.743 p_distress_bin: 0.0012`.)*
+*(Expected runtime load output: `OK -> version: eqlizer-v7.0 schema: pcen_v2_8k av: 0.666 -0.743 p_distress_bin: 0.0012`.)*
 
 ---
 
@@ -376,6 +406,8 @@ store.close()
 | **audEERING wav2vec2 & openSMILE** | SSL warm-start & `eGeMAPSv02` extractor | **CC-BY-NC-SA-4.0** / NC | Production commercial rollout requires Apache-2.0/MIT SSL + commercial DSP (`#D-12 / #D-16`) |
 
 #### Rebuild Splits, Reproduce All Metrics & Run Blind Annotation
+- **Without external raw corpora (clean judge clone):** `python eval/reproduce_all.py --summary-only` regenerates [report/results_summary_table.md](report/results_summary_table.md) from the tracked `eval/*.json` artifacts, and `python scripts/verify_reproducibility.py --full` validates live ONNX models, `demo/wavs/`, Zero-ASR AST invariants, and tests.
+- **With external corpora mounted (`data/raw/`):**
 ```powershell
 $env:PYTHONPATH = (Get-Location).Path
 .\.venv\Scripts\python.exe data/splits.py

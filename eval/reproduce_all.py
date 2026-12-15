@@ -8,15 +8,15 @@ from __future__ import annotations
 
 import csv
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
 
-from eval.call_sim import simulate_calls_and_eval
-from eval.call_sim_v2 import run_call_sim_v2
-from eval.eval_dual_branch import evaluate_dual_branch_results
-from eval.fairness import run_fairness_audit
-from eval.invariance import run_invariance_suite
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
 from eval.metrics import compute_bfsi_roi_economics
 from runtime.loader import load_runtime_gate_config
 from runtime.schemas import DEFAULT_MODEL_VERSION
@@ -262,16 +262,80 @@ def generate_results_summary_table(root: Path) -> Path:
     return out_md
 
 
+def _manifest_audio_mounted(manifest_csv: Path) -> bool:
+    """Return True if `manifest_csv` exists and at least one referenced test WAV is present on disk."""
+    if not manifest_csv.exists():
+        return False
+    seen_corpora: set[str] = set()
+    with manifest_csv.open("r", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if row.get("split") != "test":
+                continue
+            corpus = str(row.get("corpus", ""))
+            if corpus in seen_corpora:
+                continue
+            seen_corpora.add(corpus)
+            if Path(str(row.get("wav_path", ""))).exists():
+                return True
+    return False
+
+
 if __name__ == "__main__":
     import argparse
 
     ap = argparse.ArgumentParser(description="EQlizer single-command evaluation reproducer")
     ap.add_argument("--full-sweep", action="store_true", help="Re-run val operating-point sweep + latency benchmark")
+    ap.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="Regenerate report/results_summary_table.md from tracked eval/*.json without raw audio corpora",
+    )
+    ap.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero if models/ or raw audio corpora for manifest_frozen.csv are missing",
+    )
     args = ap.parse_args()
 
     root_dir = Path(__file__).resolve().parents[1]
     manifest = root_dir / "data" / "processed" / "manifest_frozen.csv"
     models = root_dir / "models"
+
+    if args.summary_only:
+        generate_results_summary_table(root_dir)
+        sys.exit(0)
+
+    has_models = (models / "dual_branch_fp32.onnx").exists() and (models / "ensemble_config.json").exists()
+    if not has_models:
+        print(
+            "[ERROR] Required runtime models missing in 'models/'.\n"
+            "  Fetch & verify models first:\n"
+            "    python scripts/fetch_models.py\n"
+            "  Or regenerate the summary table from tracked eval/*.json artifacts only:\n"
+            "    python eval/reproduce_all.py --summary-only",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if not _manifest_audio_mounted(manifest):
+        print(
+            "[WARN] Raw audio corpora for data/processed/manifest_frozen.csv are not mounted on disk.\n"
+            "  Full raw-corpus benchmark re-evaluation requires downloading the public datasets\n"
+            "  listed in README.md and running `python data/splits.py` first.\n"
+            "  Regenerating report/results_summary_table.md from tracked eval/*.json artifacts instead.\n"
+            "  For zero-corpus live ONNX verification on tracked demo WAVs, run:\n"
+            "    python scripts/verify_reproducibility.py",
+            file=sys.stderr if args.strict else sys.stdout,
+        )
+        generate_results_summary_table(root_dir)
+        sys.exit(1 if args.strict else 0)
+
+    from eval.call_sim import simulate_calls_and_eval
+    from eval.call_sim_v2 import run_call_sim_v2
+    from eval.eval_dual_branch import evaluate_dual_branch_results
+    from eval.fairness import run_fairness_audit
+    from eval.invariance import run_invariance_suite
+
     cache_npz = root_dir / "data" / "processed" / "features_cache_8k.npz"
     ens_cfg_p = models / "ensemble_config.json"
     ens_cfg = json.loads(ens_cfg_p.read_text(encoding="utf-8")) if ens_cfg_p.exists() else {}

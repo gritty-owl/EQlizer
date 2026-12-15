@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "model_version": "eqlizer-v7.0",
+  "dsp_schema": "pcen_v2_8k",
+  "license_tier": "research_nc",
+  "release_tag": "v7.0-models",
+  "archive_name": "eqlizer-v7.0-models.tar.gz",
+  "sources": {
+    "github_release_archive": "https://github.com/gritty-owl/EQlizer/releases/download/v7.0-models/eqlizer-v7.0-models.tar.gz",
+    "github_release_base_url": "https://github.com/gritty-owl/EQlizer/releases/download/v7.0-models",
+    "huggingface_resolve_base_url": "",
+    "google_drive_folder": "https://drive.google.com/drive/folders/1zDqMq4cFQsuWvwXxkCMeh96ZxmCGbGW4"
+  },
+  "artifacts": [
+    {
+      "name": "ssl_pstn_6l_v7_fp32.onnx",
+      "bytes": 364006715,
+      "sha256": "40113da7c1470761bda43dda4d37479bf4894d865d1db1261fbd703242838ebf",
+      "required": true,
+      "role": "Contiguous 6-layer L0..L5 PSTN SSL specialist (w_ssl_av=0.75, w_ssl_cls=0.55, w_ssl_bin=0.75)"
+    },
+    {
+      "name": "dual_branch_fp32.onnx",
+      "bytes": 2282771,
+      "sha256": "1253a7478721ea64a3e50238332e0b361453a0a105cc8b419bf6dd8ac16d0d26",
+      "required": true,
+      "role": "Primary 8 kHz pcen_v2_8k CNN-BiGRU Dual-Branch NN"
+    },
+    {
+      "name": "dual_branch_stage_c_fp32.onnx",
+      "bytes": 2333331,
+      "sha256": "8b750522db633dbfa3319058c6f7d4d1dc433d00be1c595c920d010fd48145b6",
+      "required": true,
+      "role": "Auxiliary Stage-C Dual-Branch ONNX checkpoint"
+    },
+    {
+      "name": "egemaps_gbdt_5cls.onnx",
+      "bytes": 2668482,
+      "sha256": "d5db901c7c89b1864f0a6900e3d169a5236338a01d50901af1b0c76c1965533c",
+      "required": true,
+      "role": "HistGBDT 5-class ONNX head (w_gbdt_cls=0.35)"
+    },
+    {
+      "name": "egemaps_gbdt_bin.onnx",
+      "bytes": 252931,
+      "sha256": "82670d5f26b9a6f1eb77cd6f5d43a7e22a06530ff7e218900f6893f2b464c929",
+      "required": true,
+      "role": "HistGBDT binary distress ONNX head"
+    },
+    {
+      "name": "tier0_egemaps_fp32.onnx",
+      "bytes": 513284,
+      "sha256": "38c3e2dc9ca7ca21c6fffd7e05eb715d7be908bbafb09477bb5b1d5544887bc5",
+      "required": true,
+      "role": "Tier-0 fallback eGeMAPS-only MLP"
+    },
+    {
+      "name": "ensemble_config.json",
+      "bytes": 1667,
+      "sha256": "0137c3fcb14cef57e77b54efdd7547b2049d99482570be96e4c4005d341a37c3",
+      "required": true,
+      "role": "Calibrated eqlizer-v7.0 ensemble weights and SafetyGate operating point"
+    },
+    {
+      "name": "priors_egemaps_8k.npz",
+      "bytes": 1220,
+      "sha256": "8f20a4317d5af8892d9660f9d29a93b936feb5b45d4e787b9ae23d7a087dda4e",
+      "required": true,
+      "role": "Speaker-equalized pcen_v2_8k population priors"
+    }
+  ]
+}
